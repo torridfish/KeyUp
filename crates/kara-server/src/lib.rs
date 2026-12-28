@@ -16,6 +16,7 @@ pub mod events;
 pub mod files;
 pub mod images;
 pub mod library;
+pub mod media_cache;
 pub mod model_folder;
 pub mod music_servers;
 pub mod net;
@@ -223,6 +224,7 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
                 .any(|r| r.lock().last_seen(s, now).is_some_and(|t| now - t < 3_600_000.0))
         })
     }));
+    app.media_cache.cleanup_parts(&app.library()).await;
     app.sync_rooms();
     app.net.set_router(Some(router(&app)));
     if !net::apply(&app).await {

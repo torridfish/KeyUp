@@ -362,6 +362,8 @@ pub struct StageLoad {
     pub difficulty: Difficulty,
     pub f0: Option<F0Track>,
     pub scoring: bool,
+    /// Keeps the media cache from evicting this song while the native engine plays it.
+    pub media_hold: Option<std::sync::Arc<crate::media_cache::MediaCacheHold>>,
 }
 /// One file per microphone, without backing track or effects.
 #[derive(Debug, Clone, Default)]

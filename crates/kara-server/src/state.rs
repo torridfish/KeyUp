@@ -31,6 +31,8 @@ pub struct App {
     pub rooms: Rooms,
     pub voices: Arc<crate::rooms::Voices>,
     pub services: Services,
+    /// Metadata stays in the library; missing media files are fetched on demand and evicted LRU.
+    pub media_cache: crate::media_cache::MediaCache,
     /// The layer that hands imports to a compute host, which is `services.imports`.
     pub remote: Arc<crate::compute::remote::Remote>,
     /// State while processing for another computer.
@@ -128,6 +130,7 @@ impl App {
         remote: Arc<crate::compute::remote::Remote>,
     ) -> Self {
         let setup_code = (!settings.setup_done).then(new_setup_code);
+        let media_cache = crate::media_cache::MediaCache::new(cfg.media_cache.clone());
         let queued: Queued = db
             .read_sync(|c| crate::db::meta_get(c, WAITING))
             .unwrap_or_default()
@@ -149,6 +152,7 @@ impl App {
             rooms,
             voices: Arc::new(voices),
             services,
+            media_cache,
             remote,
             share: Default::default(),
             limiter: Limiter::default(),

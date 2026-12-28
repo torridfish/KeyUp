@@ -41,6 +41,17 @@ impl Range {
     }
 }
 
+/// Options for remote media: metadata stays in the library folder, while large media files are
+/// downloaded on demand and cached locally.
+#[derive(Debug, Clone)]
+pub struct MediaCacheConfig {
+    /// Base URL of the remote media store. Files are requested as `<source>/<song id>/<name>`.
+    pub source: String,
+    /// Maximum number of songs whose media files may stay in the local cache.
+    pub songs: usize,
+    /// Optional bearer token sent when fetching media.
+    pub token: Option<String>,
+}
 /// Options for demo data.
 #[derive(Debug, Clone, Default)]
 pub struct DemoOptions {
@@ -65,6 +76,8 @@ pub struct ServerConfig {
     /// Running embedded in the desktop app.
     pub embedded: bool,
     pub demo: Option<DemoOptions>,
+    /// Remote media source + local LRU cache settings.
+    pub media_cache: Option<MediaCacheConfig>,
     /// The frontend is served by the Vite development server instead, e.g. http://localhost:5173.
     pub dev_proxy: Option<String>,
     pub allow_hosts: Vec<String>,
@@ -108,6 +121,7 @@ impl ServerConfig {
             headless: false,
             embedded: false,
             demo: None,
+            media_cache: None,
             dev_proxy: None,
             allow_hosts: vec![],
             allow_origins: vec![],
@@ -138,6 +152,22 @@ impl ServerConfig {
         let mut c = Self::new(data);
         if let Some(m) = var("KARAOKE_MODELS") {
             c.models_dir = m;
+        }
+        if let Some(source) = std::env::var("KARAOKE_MEDIA_SOURCE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            let songs = std::env::var("KARAOKE_MEDIA_CACHE_SONGS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(3);
+            c.media_cache = Some(MediaCacheConfig {
+                source,
+                songs,
+                token: std::env::var("KARAOKE_MEDIA_TOKEN").ok().filter(|s| !s.is_empty()),
+            });
         }
         c
     }

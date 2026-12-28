@@ -217,6 +217,9 @@ For every option, run `karaoke-server --help`.
 | `KARAOKE_TRUSTED_PROXY` | Reverse proxies on another computer or in a container, separated by commas, for example `192.168.1.5`. Enter only the address of the proxy, never a whole range |
 | `KARAOKE_SHARED_ADDRESS` | Addresses that many people share, separated by commas. Connections from them always count as external. Compose uses it to mark Docker's gateway. If a plain TCP tunnel runs on another computer or in a container, add its address too |
 | `KARAOKE_UNTRUSTED_LOOPBACK` | `true` means that connections from the local address do not count as the host itself. Required with plain TCP tunnels |
+| `KARAOKE_MEDIA_SOURCE` | Base URL of a remote media store; metadata stays local and missing media files are fetched as `<source>/<song id>/<file>` |
+| `KARAOKE_MEDIA_CACHE_SONGS` | With `KARAOKE_MEDIA_SOURCE`, how many songs may keep their media files locally (LRU, default 3) |
+| `KARAOKE_MEDIA_TOKEN` | Optional bearer token for `KARAOKE_MEDIA_SOURCE` |
 
 ## Docker and NAS
 

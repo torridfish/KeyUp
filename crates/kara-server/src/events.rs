@@ -512,6 +512,8 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         relay_chart(c, p);
     }
     let s = app.settings();
+    app.media_cache.ensure_slots(&app.library(), &item.song).await.map_err(|e| e.0)?;
+    let media_hold = std::sync::Arc::new(app.media_cache.hold(&item.song.id));
     Ok(StageLoad {
         item_id: item.id.clone(),
         song: item.song.clone(),
@@ -522,6 +524,7 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         difficulty: s.difficulty,
         f0,
         scoring: s.features.scoring && item.scoring && item.song.mode == ImportMode::Full,
+        media_hold: Some(media_hold),
     })
 }
 /// Do not reopen the device when only effects or volume differ, so that sound is not interrupted

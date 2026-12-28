@@ -20,6 +20,8 @@ struct State {
     /** Phones played through the speakers. Recorded here because the engine gets reopened. */
     speakers: HashSet<String>,
     cast: Cast,
+    /// Keeps the current native song's media files from being evicted.
+    media_hold: Option<std::sync::Arc<crate::media_cache::MediaCacheHold>>,
 }
 /// Who uses which microphone.
 #[derive(Default, Clone)]
@@ -124,6 +126,7 @@ impl Native {
                 recording: false,
                 speakers: HashSet::new(),
                 cast: Cast::default(),
+                media_hold: None,
             })),
             tx: broadcast::channel(1024).0,
         };
@@ -300,6 +303,7 @@ impl NativeAudio for Native {
             me.lock().cast = cast;
             e.set_scoring(s.scoring);
             e.load(paths, s.chart.as_ref().unwrap_or(&empty))?;
+            me.lock().media_hold = s.media_hold;
             Ok(())
         })
         .await
@@ -412,6 +416,7 @@ impl NativeAudio for Native {
         if let Some(e) = self.engine() {
             e.unload();
         }
+        self.lock().media_hold = None;
         self.discard_recording();
     }
     fn close(&self) {

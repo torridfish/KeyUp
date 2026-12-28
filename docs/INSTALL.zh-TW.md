@@ -216,6 +216,9 @@ sudo ./install.sh
 | `KARAOKE_TRUSTED_PROXY` | 在另一台電腦或容器裡的反向代理，以逗號分隔，例如 `192.168.1.5`。只填代理本身的位址，不要填整個網段 |
 | `KARAOKE_SHARED_ADDRESS` | 很多人共用的位址，以逗號分隔。來自這些位址的連線一律視為外部。Compose 用它標出 Docker 的閘道；純 TCP 通道在另一台電腦或容器時，也要填通道的位址 |
 | `KARAOKE_UNTRUSTED_LOOPBACK` | `true` 時，從本機位址來的連線不視為主機本人。使用純 TCP 通道時必須設定 |
+| `KARAOKE_MEDIA_SOURCE` | 遠端媒體儲存庫的 URL；metadata 留在本機，缺少的媒體檔會從 `<source>/<song id>/<file>` 下載 |
+| `KARAOKE_MEDIA_CACHE_SONGS` | 搭配 `KARAOKE_MEDIA_SOURCE`，本機最多保留幾首歌曲的媒體檔（LRU，預設 3） |
+| `KARAOKE_MEDIA_TOKEN` | `KARAOKE_MEDIA_SOURCE` 的 optional Bearer token |
 
 ## Docker 與 NAS
 

@@ -159,6 +159,24 @@ async fn sung(app: &AppState, p: &Performance) -> ApiResult<Option<Sung>> {
         })
         .await
 }
+/// Ensure a specific stem is local before a handler reads it.
+async fn ensure_stem(app: &AppState, song: &Song, key: &str) -> ApiResult<()> {
+    if let Some(a) = song.stems.get(key) {
+        app.media_cache.ensure(&app.library(), &song.id, &a.path).await?;
+    }
+    Ok(())
+}
+/// The first slot used by loudness and delay is the instrumental, or the original when there is
+/// no instrumental.
+async fn ensure_slot0(app: &AppState, song: &Song) -> ApiResult<()> {
+    if song.stems.contains_key("instrumental") {
+        ensure_stem(app, song, "instrumental").await
+    } else if song.stems.contains_key("original") {
+        ensure_stem(app, song, "original").await
+    } else {
+        Ok(())
+    }
+}
 fn song_of(app: &App, s: Sung, meta: VoiceMeta) -> ApiResult<TakeSong> {
     Ok(TakeSong {
         dir: library::dir(&app.library(), &s.song.id)?,
@@ -222,6 +240,10 @@ pub async fn take(
         })
         .collect();
     if let Some(s) = &s {
+        let _hold = app.media_cache.hold(&s.song.id);
+        if let Err(e) = ensure_slot0(&app, &s.song).await {
+            tracing::warn!("media cache for loudness of {}: {e}", s.song.id);
+        }
         let mut raw = vec![];
         for v in &voices {
             raw.push((
@@ -337,6 +359,8 @@ pub async fn stem(
     };
     let s = sung(&app, &p).await?.ok_or_else(|| AppError::not_found("song"))?;
     let (t, svc) = (song_of(&app, s, need_voice(&p)?)?, app.services.takes.clone());
+    let _hold = app.media_cache.hold(&t.song.id);
+    app.media_cache.ensure_slots(&app.library(), &t.song).await?;
     let what = format!(
         "stem {stem:?} {} {} {}",
         t.song.id,
@@ -360,6 +384,8 @@ pub async fn delay(
     let meta = need_voice(&p)?;
     let raw = recording_file(&app, &p.id).await?;
     let s = sung(&app, &p).await?.ok_or_else(|| AppError::not_found("song"))?;
+    let _hold = app.media_cache.hold(&s.song.id);
+    ensure_slot0(&app, &s.song).await?;
     let t = song_of(&app, s, meta)?;
     let _one = app.rendering.acquire().await.map_err(AppError::internal)?;
     let cancel = CancellationToken::new();
@@ -399,6 +425,8 @@ pub async fn mix(
     let p = listenable(&app, &auth, id).await?;
     let list = all(&app, &p).await?;
     let s = sung(&app, &p).await?.ok_or_else(|| AppError::not_found("song"))?;
+    let _hold = app.media_cache.hold(&s.song.id);
+    app.media_cache.ensure_slots(&app.library(), &s.song).await?;
     let meta = need_voice(&p).or_else(|e| list.iter().find_map(|p| p.voice.clone()).ok_or(e))?;
     let gain = |g: f32| if g.is_finite() { g.clamp(0.0, 8.0) } else { 0.0 };
     let (windows, fill) = timing(Some(&s), &list);
