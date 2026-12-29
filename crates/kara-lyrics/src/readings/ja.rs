@@ -83,6 +83,10 @@ const SPECIAL: &[(&str, &[&str])] = &[
     ("微笑み", &["ほほえみ", "えみ"]),
     ("良い", &["いい", "よい"]),
     ("行く", &["いく", "ゆく"]),
+    ("彷徨", &["さまよ"]),
+    ("泥濘", &["ぬかる"]),
+    ("破片", &["かけら"]),
+    ("足宛", &["もが"]),
 ];
 
 /// Words IPADIC reads in a way lyrics do not.
@@ -104,6 +108,10 @@ const FIX: &[(&str, &str)] = &[
     ("君", "きみ"),
     ("数多", "あまた"),
     ("紅魔", "こうま"),
+    ("1人", "ひとり"),
+    ("１人", "ひとり"),
+    ("2人", "ふたり"),
+    ("２人", "ふたり"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1194,6 +1202,29 @@ mod tests {
             w.iter().map(|w| (w.start, w.surface.as_str())).collect::<Vec<_>>(),
             [(1, "今"), (3, "上"), (4, "を")]
         );
+    }
+    #[test]
+    fn a_song_only_reading_is_heard() {
+        // 破片 is a word the dictionary knows, and its song reading can be trusted from what is heard.
+        assert_eq!(read("破片を", "破片", Some("かけらを")), "かけら");
+        assert_eq!(read("破片を", "破片", Some("はへんを")), "はへん");
+    }
+    #[test]
+    fn one_or_two_people() {
+        for (s, want) in
+            [("1人が", "ひとり"), ("１人が", "ひとり"), ("2人が", "ふたり"), ("２人が", "ふたり")]
+        {
+            let w = analyze(s);
+            assert_eq!(
+                (w[0].surface.as_str(), w[0].reading.as_str()),
+                (s.trim_end_matches('が'), want)
+            );
+            assert_eq!((w[1].surface.as_str(), w[1].reading.as_str()), ("が", "が"));
+        }
+        // A number with more than one digit is not a count of people.
+        let w = analyze("12人が");
+        assert_ne!(w[0].reading, "ふたり");
+        assert_ne!(w.iter().map(|w| w.reading.as_str()).collect::<String>(), "ふたりが");
     }
     #[test]
     fn a_heard_reading_must_end_like_the_word() {
