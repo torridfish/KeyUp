@@ -82,6 +82,10 @@ pub async fn export(
             Ok(())
         })
         .await?;
+    for id in &o.song_ids {
+        app.media_cache.ensure_optional(&app.library(), id, "chart.json").await?;
+        app.media_cache.ensure_optional(&app.library(), id, "f0.json").await?;
+    }
     // Preparing reads every file to compute checksums, so only one at a time.
     let _one = app.exporting.acquire().await.map_err(AppError::internal)?;
     let file = app.services.archives.export(o, name).await?;

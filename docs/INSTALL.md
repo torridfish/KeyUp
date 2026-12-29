@@ -218,8 +218,26 @@ For every option, run `karaoke-server --help`.
 | `KARAOKE_SHARED_ADDRESS` | Addresses that many people share, separated by commas. Connections from them always count as external. Compose uses it to mark Docker's gateway. If a plain TCP tunnel runs on another computer or in a container, add its address too |
 | `KARAOKE_UNTRUSTED_LOOPBACK` | `true` means that connections from the local address do not count as the host itself. Required with plain TCP tunnels |
 | `KARAOKE_MEDIA_SOURCE` | Base URL of a remote media store; metadata stays local and missing media files are fetched as `<source>/<song id>/<file>` |
-| `KARAOKE_MEDIA_CACHE_SONGS` | With `KARAOKE_MEDIA_SOURCE`, how many songs may keep their media files locally (LRU, default 3) |
+| `KARAOKE_MEDIA_CACHE_SONGS` | With `KARAOKE_MEDIA_SOURCE` or `KARAOKE_STORAGE_CATALOG`, how many songs may keep their media files locally (LRU, default 3) |
 | `KARAOKE_MEDIA_TOKEN` | Optional bearer token for `KARAOKE_MEDIA_SOURCE` |
+| `KARAOKE_STORAGE_CATALOG` | Path to a JSON catalog with multiple HTTP sources and per-song `source`, `metadata_source` or `media_source` overrides. Replaces `KARAOKE_MEDIA_SOURCE`; missing `chart.json` and `f0.json` are fetched on demand too (other metadata stays local) |
+
+`KARAOKE_STORAGE_CATALOG` example:
+
+```json
+{
+  "default_source": "drive",
+  "sources": {
+    "drive": { "url": "http://127.0.0.1:9999" },
+    "r2": { "url": "https://example.invalid/karaoke", "token": "optional" }
+  },
+  "songs": {
+    "song-id": { "metadata_source": "drive", "media_source": "r2" }
+  }
+}
+```
+
+On-demand metadata currently covers `chart.json` and `f0.json` for playback, song/export and room outlines. Library sharing and reprocessing still expect local metadata files.
 
 ## Docker and NAS
 

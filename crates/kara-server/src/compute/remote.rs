@@ -1650,6 +1650,9 @@ impl ImportService for Remote {
         self.not_away(song)?;
         self.inner.undo_fix(song, discard_edits).await
     }
+    fn before_work(&self, f: kara_pipeline::BeforeWork) {
+        self.inner.before_work(f)
+    }
     fn watch_songs(&self, f: OnAir) {
         *self.singing.write().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
         self.inner.watch_songs(f);

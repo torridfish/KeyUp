@@ -217,8 +217,26 @@ sudo ./install.sh
 | `KARAOKE_SHARED_ADDRESS` | 很多人共用的位址，以逗號分隔。來自這些位址的連線一律視為外部。Compose 用它標出 Docker 的閘道；純 TCP 通道在另一台電腦或容器時，也要填通道的位址 |
 | `KARAOKE_UNTRUSTED_LOOPBACK` | `true` 時，從本機位址來的連線不視為主機本人。使用純 TCP 通道時必須設定 |
 | `KARAOKE_MEDIA_SOURCE` | 遠端媒體儲存庫的 URL；metadata 留在本機，缺少的媒體檔會從 `<source>/<song id>/<file>` 下載 |
-| `KARAOKE_MEDIA_CACHE_SONGS` | 搭配 `KARAOKE_MEDIA_SOURCE`，本機最多保留幾首歌曲的媒體檔（LRU，預設 3） |
+| `KARAOKE_MEDIA_CACHE_SONGS` | 搭配 `KARAOKE_MEDIA_SOURCE` 或 `KARAOKE_STORAGE_CATALOG`，本機最多保留幾首歌曲的媒體檔（LRU，預設 3） |
 | `KARAOKE_MEDIA_TOKEN` | `KARAOKE_MEDIA_SOURCE` 的 optional Bearer token |
+| `KARAOKE_STORAGE_CATALOG` | 設定多個 HTTP 儲存來源與每首歌 `source` / `metadata_source` / `media_source` 的 JSON 檔；會取代 `KARAOKE_MEDIA_SOURCE`，缺少的 `chart.json`、`f0.json` 也會按需下載，其他 metadata 仍留在本機 |
+
+`KARAOKE_STORAGE_CATALOG` 範例：
+
+```json
+{
+  "default_source": "drive",
+  "sources": {
+    "drive": { "url": "http://127.0.0.1:9999" },
+    "r2": { "url": "https://example.invalid/karaoke", "token": "optional" }
+  },
+  "songs": {
+    "song-id": { "metadata_source": "drive", "media_source": "r2" }
+  }
+}
+```
+
+目前按需載入的 metadata 是播放、歌曲/匯出與房間 outline 需要的 `chart.json`、`f0.json`；library sharing 與重新處理仍需要本機的 metadata 檔。
 
 ## Docker 與 NAS
 

@@ -91,6 +91,7 @@ pub trait ImportService: Send + Sync {
     }
     /// Tell the importer which songs are being sung.
     fn watch_songs(&self, _on_air: Arc<dyn Fn(&str) -> bool + Send + Sync>) {}
+    fn before_work(&self, _f: kara_pipeline::BeforeWork) {}
     /// Reject this unreviewed song: stop the job and delete it. Same as `cancel` when the song is
     /// already in the library or someone else also imported it.
     async fn discard(&self, id: &str) -> SvcResult<()> {

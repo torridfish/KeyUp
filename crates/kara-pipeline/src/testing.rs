@@ -1015,6 +1015,7 @@ pub fn open_with(
         import: settings.clone(),
         parallel: 1,
         uploads: crate::uploads_in(dir.join("uploads")),
+        before_work: None,
     };
     Pipeline::open(cfg, lib, media, lyrics.clone(), engine.clone()).unwrap()
 }

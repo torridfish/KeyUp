@@ -378,6 +378,9 @@ impl App {
         }
     }
     pub async fn outlines(&self, songs: Vec<Song>) -> HashMap<Id, Outline> {
+        for s in &songs {
+            let _ = self.media_cache.ensure_optional(&self.library(), &s.id, "chart.json").await;
+        }
         let lib = self.library();
         tokio::task::spawn_blocking(move || {
             songs

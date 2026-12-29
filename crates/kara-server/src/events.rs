@@ -497,6 +497,11 @@ pub async fn native_audio(app: AppState) {
 }
 async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiError> {
     let dir = library::dir(&app.library(), &item.song.id).map_err(|e| e.0)?;
+    app.media_cache
+        .ensure_optional(&app.library(), &item.song.id, "chart.json")
+        .await
+        .map_err(|e| e.0)?;
+    let _ = app.media_cache.ensure(&app.library(), &item.song.id, "f0.json").await;
     let d = dir.clone();
     // The original vocal pitch only affects the expression score; skip it if unreadable.
     let (chart, f0) = tokio::task::spawn_blocking(move || {

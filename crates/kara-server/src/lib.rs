@@ -210,6 +210,19 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     }
     voices.set_limits(db.write_sync(profiles::queue_limits)?);
     let app: AppState = Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote));
+    // Clean leftover partial downloads before resumed jobs (which may download metadata) start.
+    app.media_cache.cleanup_parts(&app.library()).await;
+    let a = Arc::downgrade(&app);
+    app.services.imports.before_work(Arc::new(move |id| {
+        let a = a.clone();
+        Box::pin(async move {
+            let Some(a) = a.upgrade() else { return Ok(()) };
+            for f in ["chart.json", "f0.json"] {
+                a.media_cache.ensure_optional(&a.library(), &id, f).await.map_err(|e| e.0)?;
+            }
+            Ok(())
+        })
+    }));
     let a = Arc::downgrade(&app);
     app.services.imports.watch_songs(Arc::new(move |s| {
         a.upgrade().is_some_and(|a| a.rooms.all().iter().any(|r| r.lock().sings(s)))
@@ -224,7 +237,6 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
                 .any(|r| r.lock().last_seen(s, now).is_some_and(|t| now - t < 3_600_000.0))
         })
     }));
-    app.media_cache.cleanup_parts(&app.library()).await;
     app.sync_rooms();
     app.net.set_router(Some(router(&app)));
     if !net::apply(&app).await {

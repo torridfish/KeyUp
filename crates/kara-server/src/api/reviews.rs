@@ -186,6 +186,7 @@ pub async fn song_review(
     Path(id): Path<String>,
 ) -> ApiResult<Json<SongFix>> {
     editable(&app, &auth, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     Ok(Json(app.services.imports.review_song(&id).await?))
 }
 pub async fn song_search(
@@ -210,6 +211,8 @@ pub async fn fix(
     Body(c): Body<ConfirmRequest>,
 ) -> ApiResult<(StatusCode, Json<FixResult>)> {
     let me = editable(&app, &auth, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     let mut c = tidy(c)?;
     // A relay's line split follows the lyrics; with new lyrics it no longer matches, so swap after
     // the song ends.
@@ -225,6 +228,7 @@ pub async fn undo(
     body: Option<Json<UndoRequest>>,
 ) -> ApiResult<(StatusCode, Json<FixResult>)> {
     editable(&app, &auth, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let _one = app.chart_lock.lock().await;
     let r = app.services.imports.undo_fix(&id, body.is_some_and(|b| b.discard_edits)).await?;
     fixed(&app, r).await

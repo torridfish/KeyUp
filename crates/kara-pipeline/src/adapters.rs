@@ -794,6 +794,14 @@ impl Stack {
         Self::open_at(WorkerPaths::new(data_dir, models_dir), settings).await
     }
     pub async fn open_at(paths: WorkerPaths, settings: &AppSettings) -> Result<Self> {
+        Self::open_at_with(paths, settings, None).await
+    }
+    /// [`Self::open_at`] with a hook for [`PipelineConfig::before_work`].
+    pub async fn open_at_with(
+        paths: WorkerPaths,
+        settings: &AppSettings,
+        before_work: Option<crate::BeforeWork>,
+    ) -> Result<Self> {
         let data_dir = &paths.data_dir.clone();
         let tools = Tools::new(
             data_dir.join("tools"),
@@ -818,6 +826,7 @@ impl Stack {
             import: settings.import_plan(),
             parallel: settings.models.parallel_jobs,
             uploads: crate::uploads_in(data_dir.join("uploads")),
+            before_work,
         };
         let pipeline = Pipeline::open(
             cfg,

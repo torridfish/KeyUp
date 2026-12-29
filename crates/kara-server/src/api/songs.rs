@@ -271,6 +271,7 @@ pub async fn keep(app: &AppState, id: &str) -> ApiResult<()> {
 /// Lyrics and notes, plus the revision of the content. The revision is computed the same way as
 /// `kara_pipeline::Library::chart_revision`.
 async fn chart_at(app: &AppState, id: &str) -> ApiResult<Option<(Chart, String)>> {
+    app.media_cache.ensure_optional(&app.library(), id, "chart.json").await?;
     let b = match tokio::fs::read(library::dir(&app.library(), id)?.join("chart.json")).await {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -398,6 +399,7 @@ pub async fn f0(
     Path(id): Path<String>,
 ) -> ApiResult<Json<F0Track>> {
     auth.reader()?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     Ok(Json(package(&app, &id, "f0.json").await?.ok_or_else(|| AppError::not_found("f0 track"))?))
 }
 pub async fn conflicts(
@@ -426,6 +428,7 @@ pub async fn resolve_conflict(
     let s = song(&app, &id).await?;
     let expected = if_match(&headers)?;
     let _one = app.chart_lock.lock().await;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     if let Some(r) =
         app.services.imports.resolve_conflict(&id, &cid, b.use_heard, expected.as_deref()).await
     {
@@ -519,6 +522,7 @@ pub async fn apply_lyrics(
     };
     let expected = if_match(&headers)?;
     let _one = app.chart_lock.lock().await;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     unchanged(chart_at(&app, &id).await?.as_ref(), expected.as_deref())?;
     Ok((
         StatusCode::ACCEPTED,
@@ -545,6 +549,8 @@ pub async fn reprocess(
     if b.stages.is_empty() {
         return Err(AppError::invalid("stages is empty"));
     }
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(app.services.imports.reprocess(&id, b.stages, Some(me.id.clone())).await?),
@@ -622,6 +628,7 @@ pub async fn export(
         return Err(AppError::invalid("format must be lrc, elrc, ass, ttml, ultrastar or srt"));
     }
     let s = song(&app, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let ch: Chart =
         package(&app, &id, "chart.json").await?.ok_or_else(|| AppError::not_found("chart"))?;
     let (mime, bytes) = app.services.lyrics.export(&s, &ch, &q.format)?;

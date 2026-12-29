@@ -168,6 +168,9 @@ pub(crate) async fn run(p: &Arc<Pipeline>, j: &Arc<Job>) -> Result<()> {
 }
 async fn work_on(p: &Arc<Pipeline>, j: &Arc<Job>, id: &str, what: &JobKind) -> Result<()> {
     let id = id.to_string();
+    if let Some(f) = &p.before_work {
+        f(id.clone()).await?
+    }
     let song = p.library.require(&id)?;
     let ready = || {
         let sent = lock(&j.rec).ready_sent;

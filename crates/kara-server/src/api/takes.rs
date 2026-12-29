@@ -146,18 +146,19 @@ struct Sung {
 async fn sung(app: &AppState, p: &Performance) -> ApiResult<Option<Sung>> {
     // A song being listened to or exported must not be removed by automatic cleanup.
     app.remote.library.touch(&p.song_id);
+    let id = p.song_id.clone();
+    let song = app.db.read(move |c| Ok(library::get(c, &id)?.filter(|s| !s.away))).await?;
+    let Some(song) = song else { return Ok(None) };
+    app.media_cache.ensure_optional(&app.library(), &p.song_id, "chart.json").await?;
     let (id, plan, lib) = (p.song_id.clone(), p.relay.clone(), app.library());
-    app.db
-        .read(move |c| {
-            let Some(song) = library::get(c, &id)?.filter(|s| !s.away) else { return Ok(None) };
-            let mut chart: Option<Chart> =
-                library::read_json(&library::dir(&lib, &id)?.join("chart.json"))?;
-            if let (Some(c), Some(p)) = (&mut chart, &plan) {
-                relay_chart(c, p);
-            }
-            Ok(Some(Sung { song, chart }))
-        })
-        .await
+    let mut chart: Option<Chart> = app
+        .db
+        .read(move |_| library::read_json(&library::dir(&lib, &id)?.join("chart.json")))
+        .await?;
+    if let (Some(c), Some(p)) = (&mut chart, &plan) {
+        relay_chart(c, p);
+    }
+    Ok(Some(Sung { song, chart }))
 }
 /// Ensure a specific stem is local before a handler reads it.
 async fn ensure_stem(app: &AppState, song: &Song, key: &str) -> ApiResult<()> {
@@ -386,6 +387,7 @@ pub async fn delay(
     let s = sung(&app, &p).await?.ok_or_else(|| AppError::not_found("song"))?;
     let _hold = app.media_cache.hold(&s.song.id);
     ensure_slot0(&app, &s.song).await?;
+    let _ = app.media_cache.ensure(&app.library(), &s.song.id, "f0.json").await;
     let t = song_of(&app, s, meta)?;
     let _one = app.rendering.acquire().await.map_err(AppError::internal)?;
     let cancel = CancellationToken::new();
