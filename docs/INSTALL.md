@@ -433,6 +433,8 @@ scripts/build.sh --skip wasm,server --no-bundle   # only the desktop program, in
 ```
 
 The results and `SHA256SUMS.txt` are in `dist/`. Before the web interface is built, `scripts/licenses.mjs` writes the third-party licenses of packages, models and tools to `web/public/licenses.txt`, and stops if it finds one that is not allowed, such as GPL. A running KeyUp serves the list at `/licenses.txt`.
+
+To read Japanese with UniDic instead of IPADIC, build the server with `cargo build --release -p kara-server --no-default-features --features unidic` (the `kara-lyrics` crate on its own: `--no-default-features --features embed-ja-unidic`). Both dictionaries are then in the binary and UniDic is used.
 Tauri downloads NSIS to `%LOCALAPPDATA%\tauri`. The VC++ runtime in the Windows builds comes from the `VC\Redist` folder of Visual Studio on the building computer. The build checks Microsoft's signature and prints the versions and SHA-256 hashes.
 
 `.github/workflows/build.yml` builds all three platforms on GitHub. It runs when you push a `v*` tag or start it by hand.

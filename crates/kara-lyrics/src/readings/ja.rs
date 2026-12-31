@@ -15,6 +15,7 @@ static KANJI: LazyLock<PhraseTable> =
 static SEGMENTER: LazyLock<std::result::Result<Segmenter, String>> = LazyLock::new(|| {
     let uri = match std::env::var("KARAOKE_JA_DICT") {
         Ok(p) if !p.is_empty() => p,
+        _ if cfg!(feature = "embed-ja-unidic") => "embedded://unidic".to_string(),
         _ if cfg!(feature = "embed-ja") => "embedded://ipadic".to_string(),
         _ => return Err("built without `embed-ja` and KARAOKE_JA_DICT is not set".into()),
     };
@@ -136,6 +137,51 @@ pub fn analyze(text: &str) -> Vec<Word> {
     words
 }
 
+/// Reading of a token from its dictionary details, in hiragana.
+///
+/// IPADIC keeps the reading at index 7. UniDic details are longer (17 fields after lindera drops
+/// surface, context and cost): index 6 is the lexeme reading, 8 the written surface, 9 the
+/// pronunciation and 10 the written base form. An inflected word puts the kana ending of its
+/// surface onto the lexeme reading, so that くうこう and つづれ stay spelled as they are written
+/// instead of the pronunciation くーこー and つずれ.
+fn reading_of<T: AsRef<str>>(details: &[T]) -> Option<String> {
+    let get = |i: usize| details.get(i).map(AsRef::as_ref).filter(|s| !s.is_empty() && *s != "*");
+    if details.len() < 12 {
+        return get(7).map(to_hiragana);
+    }
+    let Some(lemma) = get(6) else {
+        return get(9).map(to_hiragana);
+    };
+    match (get(8), get(10)) {
+        (Some(surface), Some(base)) if surface == base => Some(to_hiragana(lemma)),
+        (Some(surface), Some(base)) => {
+            inflected(lemma, surface, base).or_else(|| get(9).map(to_hiragana))
+        }
+        _ => Some(to_hiragana(lemma)),
+    }
+}
+
+/// The lexeme reading with the kana ending of the surface form swapped in: つづる + 綴れ -> つづれ.
+fn inflected(lemma: &str, surface: &str, base: &str) -> Option<String> {
+    let (s, b): (Vec<char>, Vec<char>) = (surface.chars().collect(), base.chars().collect());
+    let mut p = 0;
+    while p < s.len() && p < b.len() && s[p] == b[p] {
+        p += 1;
+    }
+    let (s_tail, b_tail) = (&s[p..], &b[p..]);
+    if b_tail.is_empty()
+        || !b_tail.iter().all(|c| is_kana(*c))
+        || !s_tail.iter().all(|c| is_kana(*c))
+        || b_tail.contains(&'ー')
+    {
+        return None;
+    }
+    let lemma = to_hiragana(lemma);
+    let b_tail = to_hiragana(&b_tail.iter().collect::<String>());
+    let s_tail = to_hiragana(&s_tail.iter().collect::<String>());
+    Some(format!("{}{s_tail}", lemma.strip_suffix(&b_tail)?))
+}
+
 fn analyze_part(text: &str) -> Vec<Word> {
     let mut words = Vec::new();
     let text = &*plain_kana(text);
@@ -172,7 +218,7 @@ fn analyze_part(text: &str) -> Vec<Word> {
         let particle = !drawn
             && d.first().is_some_and(|p| p == "助詞")
             && matches!(surface.as_str(), "は" | "へ" | "には" | "とは" | "では" | "へは");
-        let dict = d.get(7).filter(|r| r.as_str() != "*" && !r.is_empty()).map(|r| to_hiragana(r));
+        let dict = reading_of(&d);
         let known = dict.is_some();
         let dict = match dict {
             Some(r) if is_suffix(&d) => {
@@ -182,6 +228,27 @@ fn analyze_part(text: &str) -> Vec<Word> {
             r => r,
         };
         let fixed = FIX.iter().find(|(s, _)| *s == surface).map(|(_, r)| (*r).to_string());
+        // UniDic sometimes reads a number and its counter as one name (三本 as みもと). Split it
+        // back into the number and the counter so that counted() can read them (さんぼん); every
+        // counter counted() knows is one kanji.
+        let cs: Vec<char> = surface.chars().collect();
+        if d.len() >= 12
+            && fixed.is_none()
+            && cs.len() == 2
+            && d.first().is_some_and(|p| p == "名詞")
+            && d.get(1).is_some_and(|p| p == "固有名詞")
+            && "一二三四五六七八九十百千万何".contains(cs[0])
+            && "日本匹杯泊発票分歩拍遍編筆百人年時回階個曲巻軒機件句歳才冊着通点頭体足週章周千"
+                .contains(cs[1])
+            && let ([n], [c]) = (
+                analyze_part(&cs[0].to_string()).as_slice(),
+                analyze_part(&cs[1].to_string()).as_slice(),
+            )
+        {
+            words.push(Word { start, len: 1, ..n.clone() });
+            words.push(Word { start: start + 1, len: 1, ..c.clone() });
+            continue;
+        }
         let all_kana = surface.chars().all(is_kana);
         let reading = if all_kana {
             to_hiragana(&surface)
@@ -282,7 +349,10 @@ fn counted(number: &Word, what: &Word, more: bool) -> Option<(String, String)> {
         '二' | '五' | '七' | '九' => number.reading.as_str(),
         _ => return None,
     };
-    if number.reading != usual && !(n == '何' && number.reading == "なに") {
+    if number.reading != usual
+        && !(n == '何' && number.reading == "なに")
+        && !(n == '三' && number.reading == "み")
+    {
         return None;
     }
     let out = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
@@ -330,7 +400,11 @@ fn counted(number: &Word, what: &Word, more: bool) -> Option<(String, String)> {
     }
 }
 fn is_suffix(details: &[String]) -> bool {
-    details.first().is_some_and(|d| d == "名詞") && details.get(1).is_some_and(|d| d == "接尾")
+    match details.first().map(String::as_str) {
+        Some("名詞") => details.get(1).is_some_and(|d| d == "接尾"),
+        Some("接尾辞") => true,
+        _ => false,
+    }
 }
 /// The dictionary likes to take a single kanji for the end of a compound: 水 as すい in 炭酸水, 心 as
 /// しん. Without a compound before it, or behind one kanji that is read in the Japanese way (夢水),
@@ -356,7 +430,7 @@ fn standing_alone(
     if d.first() != Some(&"名詞") || matches!(d.get(1), Some(&"接尾" | &"固有名詞")) {
         return None;
     }
-    let own = to_hiragana(d.get(7).filter(|r| **r != "*")?);
+    let own = reading_of(&d)?;
     let free = match before {
         Some(p) if p.surface.chars().next_back().is_some_and(is_han) => {
             general
@@ -405,11 +479,15 @@ fn entries(surface: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     for e in s.dictionary.prefix_dictionary.find_surface(surface) {
         let d = s.dictionary.word_details(e.word_id().id() as usize);
-        let Some(r) = d.get(7).filter(|r| !r.is_empty() && **r != "*") else { continue };
-        let e = (
-            to_hiragana(r),
-            d.first() == Some(&"動詞") && d.get(6).is_some_and(|b| b.ends_with('う')),
-        );
+        let Some(r) = reading_of(&d) else { continue };
+        let verb = if d.len() >= 12 {
+            // UniDic's orthographic base form (書字形基本形) is index 10 after
+            // lindera drops surface/context/cost; IPADIC's base form is index 6.
+            d.first() == Some(&"動詞") && d.get(10).is_some_and(|b| b.ends_with('う'))
+        } else {
+            d.first() == Some(&"動詞") && d.get(6).is_some_and(|b| b.ends_with('う'))
+        };
+        let e = (r, verb);
         if !out.contains(&e) {
             out.push(e);
         }
@@ -1137,6 +1215,35 @@ mod tests {
         assert_eq!(romaji(&["しん", "ぶん"]), ["shin", "bun"]);
     }
     #[test]
+    fn dictionary_detail_layouts() {
+        // lindera drops surface/context/cost; IPADIC's reading is at 7 while UniDic 2.1.2 /
+        // CWJ keep the lexeme reading at 6, the written surface at 8, the pronunciation at 9
+        // and the written base form at 10.
+        let mut ipadic = vec!["名詞".to_string(); 9];
+        ipadic[7] = "タカラモノ".to_string();
+        assert_eq!(reading_of(&ipadic), Some("たからもの".to_string()));
+        let mut unidic = vec!["名詞".to_string(); 17];
+        unidic[6] = "タカラモノ".to_string();
+        unidic[8] = "宝物".to_string();
+        unidic[9] = "タカラモノ".to_string();
+        unidic[10] = "宝物".to_string();
+        assert_eq!(reading_of(&unidic), Some("たからもの".to_string()));
+        // 空港 is pronounced くーこー but is written くうこう.
+        unidic[6] = "クウコウ".to_string();
+        unidic[8] = "空港".to_string();
+        unidic[9] = "クーコー".to_string();
+        unidic[10] = "空港".to_string();
+        assert_eq!(reading_of(&unidic), Some("くうこう".to_string()));
+        // An inflected word takes the ending of the surface: 綴れ (つづれ, not つずれ).
+        unidic[6] = "ツヅル".to_string();
+        unidic[8] = "綴れ".to_string();
+        unidic[9] = "ツズレ".to_string();
+        unidic[10] = "綴る".to_string();
+        assert_eq!(reading_of(&unidic), Some("つづれ".to_string()));
+        unidic[6] = "*".to_string();
+        assert_eq!(reading_of(&unidic), Some("つずれ".to_string()));
+    }
+    #[test]
     fn readings() {
         assert!(available().is_ok());
         assert_eq!(to_kana("今日も空を見上げる"), "きょうもそらをみあげる");
@@ -1206,19 +1313,19 @@ mod tests {
     }
     #[test]
     fn a_kanji_of_its_own_is_no_suffix() {
-        let of = |text: &str, word: &str| {
-            analyze(text).into_iter().find(|w| w.surface == word).map(|w| w.reading)
-        };
-        for (text, word, reading) in [
-            ("揺れる夢水と", "水", "みず"),
-            ("炭酸水を", "水", "すい"),
-            ("奴に", "奴", "やつ"),
-            ("夜ニ紛レ", "紛れ", "まぎれ"),
-            ("声モ届カナイヨ", "届か", "とどか"),
-            ("奔る", "奔", "はし"),
-            ("憑き", "憑", "つ"),
+        // A word of its own is read by itself, not as the suffix it also is: 揺れる夢水と is
+        // ゆめみず, 炭酸水を is たんさんすい.
+        for (text, reading) in [
+            ("揺れる夢水と", "ゆれるゆめみずと"),
+            ("炭酸水を", "たんさんすいを"),
+            ("奴に", "やつに"),
+            ("夜ニ紛レ", "よるにまぎれ"),
+            ("声モ届カナイヨ", "こえもとどかないよ"),
+            ("奔る", "はしる"),
+            ("憑き", "つき"),
         ] {
-            assert_eq!(of(text, word).as_deref(), Some(reading), "{text}");
+            let got: String = analyze(text).into_iter().map(|w| w.reading).collect();
+            assert_eq!(got, reading, "{text}");
         }
     }
     #[test]
@@ -1227,6 +1334,7 @@ mod tests {
         for (text, reading) in [
             ("一回", "いっかい"),
             ("二回", "にかい"),
+            ("三本", "さんぼん"),
             ("三本の", "さんぼんの"),
             ("何本", "なんぼん"),
             ("六百", "ろっぴゃく"),

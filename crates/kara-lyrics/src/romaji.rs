@@ -918,11 +918,11 @@ mod tests {
             let read: Vec<_> = l[0].tokens.iter().filter_map(|t| t.ruby.clone()).collect();
             (read.join(" "), told)
         };
-        let (text, roman) = ("静かな宴の水", "shi zu ka na e n no mi zu");
+        let (text, roman) = ("静かな花の水", "shi zu ka na ka no mi zu");
         let machine = of(LyricOrigin::Kugou, text, roman);
         assert_eq!(
             kana(std::slice::from_ref(&machine)),
-            ("しず うたげ みず".into(), vec![(3, 1, "えん".into())])
+            ("しず はな みず".into(), vec![(3, 1, "か".into())])
         );
         // Nobody takes さだめ from a table.
         let known = of(LyricOrigin::Kugou, "運命の水", "sa da me no mi zu");
@@ -930,8 +930,8 @@ mod tests {
         let voiced = of(LyricOrigin::Kugou, "白い桜の水", "shi ro i za ku ra no mi zu");
         assert_eq!(kana(&[voiced]), ("しろ ざくら みず".into(), vec![]));
         // A person overrules it.
-        let person = of(LyricOrigin::Netease, text, "shi zu ka na u ta ge no mi zu");
-        assert_eq!(kana(&[machine, person]), ("しず うたげ みず".into(), vec![]));
+        let person = of(LyricOrigin::Netease, text, "shi zu ka na ha na no mi zu");
+        assert_eq!(kana(&[machine, person]), ("しず はな みず".into(), vec![]));
     }
 
     #[test]
@@ -953,13 +953,13 @@ mod tests {
     fn sources_that_do_not_agree_leave_it_to_the_recording() {
         let of = |origin, roman: &str| RawLyrics {
             origin,
-            lines: vec![RawLine { roman: Some(roman.into()), ..RawLine::text("宴の水を") }],
+            lines: vec![RawLine { roman: Some(roman.into()), ..RawLine::text("花の水を") }],
             ..Default::default()
         };
         let (a, b, c) = (
-            of(LyricOrigin::Netease, "e n no mi zu wo"),
-            of(LyricOrigin::Amll, "u ta ge no mi zu wo"),
-            of(LyricOrigin::Qq, "e n no mi zu wo"),
+            of(LyricOrigin::Netease, "ka no mi zu wo"),
+            of(LyricOrigin::Amll, "ha na no mi zu wo"),
+            of(LyricOrigin::Qq, "ka no mi zu wo"),
         );
         let ask = |raws: &[RawLyrics]| {
             let mut l = raws[0].to_lines();
@@ -970,8 +970,8 @@ mod tests {
             (read_from(&mut l, Lang::Ja, raws), s, open)
         };
         assert_eq!(ask(std::slice::from_ref(&a)), (1, vec![], false));
-        assert_eq!(ask(&[a.clone(), b.clone()]), (0, vec![("えん".into(), false)], true));
-        assert_eq!(ask(&[a, b, c]), (0, vec![("えん".into(), true)], true));
+        assert_eq!(ask(&[a.clone(), b.clone()]), (0, vec![("か".into(), false)], true));
+        assert_eq!(ask(&[a, b, c]), (0, vec![("か".into(), true)], true));
     }
 
     #[test]

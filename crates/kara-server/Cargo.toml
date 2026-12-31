@@ -14,6 +14,8 @@ default = ["audio"]
 # Native audio engine. Servers without a sound card can turn it off, and then ALSA is not needed on
 # Linux.
 audio = ["dep:kara-audio"]
+# Read Japanese with UniDic instead of IPADIC (kara-lyrics' embed-ja-unidic feature).
+unidic = ["kara-lyrics/embed-ja-unidic"]
 
 [dependencies]
 kara-core.workspace = true

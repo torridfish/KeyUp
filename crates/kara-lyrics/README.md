@@ -57,6 +57,8 @@ All test lyrics were written for this project.
 - NetEase, QQ and Kugou are unofficial and may stop working; the others are unaffected.
 - A line that nobody heard next to an instrumental break only gets a guessed time (low confidence).
 - `embed-ja` (default) adds the IPADIC dictionary to the binary. Without it, set `KARAOKE_JA_DICT` to a
-  lindera dictionary folder.
+  lindera dictionary folder. `--no-default-features --features embed-ja-unidic` embeds UniDic
+  (lindera-unidic / unidic-mecab 2.1.2) instead; the reading field of `Token::details()` is
+  detected from its layout, so either dictionary works without rebuilding `ja.bin`.
 
 `tools/build_data.py` rebuilds `data/`.

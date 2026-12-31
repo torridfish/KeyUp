@@ -432,6 +432,8 @@ scripts/build.sh --skip wasm,server --no-bundle   # 只編譯桌面程式，在 
 ```
 
 成品與 `SHA256SUMS.txt` 在 `dist/`。建置網頁前會執行 `scripts/licenses.mjs`，把第三方授權清單寫到 `web/public/licenses.txt`，內容包含套件、模型與工具的授權；遇到 GPL 等不允許的授權會停止。執行中的程式可以在 `/licenses.txt` 看到這份清單。
+
+想用 UniDic 而不是 IPADIC 讀日文，可用 `cargo build --release -p kara-server --no-default-features --features unidic` 建置伺服器（單獨的 `kara-lyrics` 則用 `--no-default-features --features embed-ja-unidic`）。二進位會同時帶兩個辭典，實際以 UniDic 解析。
 NSIS 由 Tauri 自動下載到 `%LOCALAPPDATA%\tauri`。Windows 版附帶的 VC++ 執行階段取自這台電腦上 Visual Studio 的 `VC\Redist` 資料夾，建置時會檢查 Microsoft 的簽章並列出版本與 SHA-256。
 
 `.github/workflows/build.yml` 可以在 GitHub 上建置三個平台，推送 `v*` 標籤或手動執行時啟動。
