@@ -10,7 +10,7 @@ use crate::{
     parts::detect_parts,
     providers::{
         LyricProvider, amll::Amll, http::Http, kugou::Kugou, lrclib::Lrclib, netease::Netease,
-        preview, qq::Qq,
+        preview, qq::Qq, utaten::Utaten,
     },
     rank::Ranker,
     text::{detect_language, fold},
@@ -170,6 +170,7 @@ impl LyricsService {
                 LyricOrigin::Netease => v.push(Arc::new(Netease::new(http.clone()))),
                 LyricOrigin::Qq => v.push(Arc::new(Qq::new(http.clone()))),
                 LyricOrigin::Kugou => v.push(Arc::new(Kugou::new(http.clone()))),
+                LyricOrigin::Utaten => v.push(Arc::new(Utaten::new(http.clone()))),
                 o => {
                     return Err(LyricsError::Unsupported(format!("{o:?} is not an online source")));
                 }

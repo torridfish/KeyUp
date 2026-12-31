@@ -805,6 +805,7 @@ export default {
     netease: '網易雲音樂',
     qq: 'QQ 音樂',
     kugou: '酷狗音樂',
+    utaten: 'UtaTen',
     unofficial: '非官方介面，可能暫時失效',
     cookies_none: '未匯入',
     cookies_added: '{date} 匯入',

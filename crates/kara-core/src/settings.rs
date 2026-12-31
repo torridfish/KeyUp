@@ -927,7 +927,7 @@ impl AppSettings {
             import: ImportSettings {
                 max_video_height: 1080,
                 keep_original_audio: true,
-                lyric_providers: ["lrclib", "amll", "netease", "qq", "kugou"]
+                lyric_providers: ["lrclib", "amll", "netease", "qq", "kugou", "utaten"]
                     .map(String::from)
                     .to_vec(),
                 cookies_file: None,

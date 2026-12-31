@@ -163,6 +163,7 @@ export default {
     netease: '网易云音乐',
     qq: 'QQ 音乐',
     kugou: '酷狗音乐',
+    utaten: 'UtaTen',
     embedded: '文件内嵌',
     user: '手动输入',
     model: '模型识别',

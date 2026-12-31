@@ -1028,6 +1028,7 @@ export default {
     netease: 'NetEase Cloud Music',
     qq: 'QQ Music',
     kugou: 'Kugou Music',
+    utaten: 'UtaTen',
     unofficial: 'Unofficial access, may stop working at times',
     cookies_none: 'Not added',
     cookies_added: 'Added {date}',

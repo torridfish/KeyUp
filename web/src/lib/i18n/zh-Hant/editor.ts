@@ -160,6 +160,7 @@ export default {
     netease: '網易雲音樂',
     qq: 'QQ 音樂',
     kugou: '酷狗音樂',
+    utaten: 'UtaTen',
     embedded: '檔案內附',
     user: '手動輸入',
     model: '模型辨識',

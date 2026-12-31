@@ -11,6 +11,7 @@ pub mod kugou;
 pub mod lrclib;
 pub mod netease;
 pub mod qq;
+pub mod utaten;
 
 use crate::{
     error::{LyricsError, Result},

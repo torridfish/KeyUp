@@ -28,63 +28,31 @@ pub fn available() -> Result<()> {
 }
 
 /// Readings songs often write one way and sing another. Used to trust a heard reading sooner.
-const SPECIAL: &[(&str, &[&str])] = &[
-    ("運命", &["さだめ"]),
-    ("宇宙", &["そら"]),
-    ("永遠", &["とわ"]),
-    ("瞬間", &["とき"]),
-    ("時代", &["とき"]),
-    ("季節", &["とき"]),
-    ("理由", &["わけ"]),
-    ("本気", &["まじ"]),
-    ("女", &["ひと"]),
-    ("男", &["ひと"]),
-    ("女性", &["ひと"]),
-    ("他人", &["ひと"]),
-    ("未来", &["あす", "あした", "さき"]),
-    ("明日", &["あす", "あした"]),
-    ("故郷", &["ふるさと"]),
-    ("生命", &["いのち"]),
-    ("身体", &["からだ"]),
-    ("地球", &["ほし"]),
-    ("惑星", &["ほし"]),
-    ("真実", &["ほんとう", "まこと"]),
-    ("現実", &["いま", "ここ"]),
-    ("現在", &["いま"]),
-    ("過去", &["きのう", "むかし"]),
-    ("心臓", &["こころ", "はーと"]),
-    ("精神", &["こころ"]),
-    ("感情", &["こころ"]),
-    ("空", &["そら", "から"]),
-    ("天空", &["そら"]),
-    ("夜", &["よ", "よる"]),
-    ("私", &["わたし", "わたくし", "あたし"]),
-    ("娘", &["こ"]),
-    ("女の子", &["おんなのこ", "こ"]),
-    ("人生", &["みち", "いのち"]),
-    ("旅路", &["みち"]),
-    ("人間", &["ひと"]),
-    ("人類", &["ひと"]),
-    ("聖夜", &["いぶ"]),
-    ("楽園", &["ぱらだいす"]),
-    ("秘密", &["ひみつ", "しーくれっと"]),
-    ("場所", &["とこ", "ばしょ"]),
-    ("自分", &["じぶん", "おのれ"]),
-    ("昨日", &["きのう", "さくじつ"]),
-    ("今日", &["きょう", "こんにち"]),
-    ("一人", &["ひとり"]),
-    ("独り", &["ひとり"]),
-    ("二人", &["ふたり"]),
-    ("大地", &["だいち", "つち"]),
-    ("太陽", &["たいよう", "ひ"]),
-    ("世界", &["せかい", "ほし"]),
-    ("涙", &["なみだ"]),
-    ("貴方", &["あなた"]),
-    ("貴女", &["あなた"]),
-    ("微笑み", &["ほほえみ", "えみ"]),
-    ("良い", &["いい", "よい"]),
-    ("行く", &["いく", "ゆく"]),
-];
+/// Kept in `data/ja.ateji.tsv` as `surface<TAB>reading`, one pair per line, so the list can be
+/// exported and read by other tools too.
+static SPECIAL: LazyLock<Vec<(String, Vec<String>)>> = LazyLock::new(|| {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in include_str!("../../data/ja.ateji.tsv").lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((surface, reading)) = line.split_once('\t') else { continue };
+        let (surface, reading) = (surface.trim(), reading.trim());
+        if surface.is_empty() || reading.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(s, _)| s == surface) {
+            Some((_, readings)) => {
+                if !readings.iter().any(|r| r == reading) {
+                    readings.push(reading.to_string());
+                }
+            }
+            None => out.push((surface.to_string(), vec![reading.to_string()])),
+        }
+    }
+    out
+});
 
 /// Words IPADIC reads in a way lyrics do not.
 const FIX: &[(&str, &str)] = &[
@@ -518,8 +486,63 @@ pub(crate) fn read_as(words: &mut Vec<Word>, start: usize, len: usize, reading: 
 }
 
 /// What singers make of a word against the dictionary, as far as that is known.
-pub(crate) fn special(surface: &str) -> &'static [&'static str] {
-    SPECIAL.iter().find(|(s, _)| *s == surface).map_or(&[], |x| x.1)
+pub(crate) fn special(surface: &str) -> Vec<&'static str> {
+    SPECIAL
+        .iter()
+        .find(|(s, _)| s == surface)
+        .map(|(_, rs)| rs.iter().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Words whose ruby in lyrics reads differently from what the dictionary says, as
+/// `(surface, reading)`. These are the candidates for the list in `data/ja.ateji.tsv`; a person
+/// still checks them before they go in.
+pub fn ateji_in(raw: &crate::types::RawLyrics) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in &raw.lines {
+        if line.rubies.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = line.text.chars().collect();
+        let words = analyze(&line.text);
+        for r in &line.rubies {
+            if r.len < 2 || r.start + r.len > chars.len() {
+                continue;
+            }
+            let span: String = chars[r.start..r.start + r.len].iter().collect();
+            let reading = to_hiragana(r.reading.trim());
+            if reading.is_empty() || !reading.chars().all(is_kana) {
+                continue;
+            }
+            // Only spans that begin and end on word boundaries are word readings; a ruby that
+            // stops inside a word (格好悪い's 格好悪, 寂しくなる's 時々寂) is not.
+            let starts_word = words.iter().any(|w| w.start == r.start);
+            let ends_word = words.iter().any(|w| w.start + w.len == r.start + r.len);
+            if !starts_word || !ends_word {
+                continue;
+            }
+            // A ruby over part of a longer word is usually its kanji and the okurigana comes
+            // after it (欲しい's 欲 is ほ, 格好悪い's 格好悪 is かっこうわる). The dictionary
+            // reading of the words that overlap the span begins with that ruby, so it is not a
+            // special reading. The same goes for a ruby that covers several words (毎日思).
+            let context: String = words
+                .iter()
+                .filter(|w| w.start < r.start + r.len && w.start + w.len > r.start)
+                .map(|w| w.reading.as_str())
+                .collect();
+            if context.starts_with(&reading) || rough(&context).starts_with(&rough(&reading)) {
+                continue;
+            }
+            let dict: String = analyze(&span).into_iter().map(|w| w.reading).collect();
+            if dict.is_empty() || dict == reading || rough(&dict) == rough(&reading) {
+                continue;
+            }
+            if !out.iter().any(|(s, x)| s == &span && x == &reading) {
+                out.push((span, reading));
+            }
+        }
+    }
+    out
 }
 
 /// Some lyrics write everything but the kanji in katakana, 夜ニ紛レ, which no dictionary can cut into
@@ -972,8 +995,8 @@ pub fn apply_heard(words: &mut [Word], heard: &str) {
                     || (w.surface.starts_with(s)
                         && s.chars().count() + 1 >= w.surface.chars().count())
             })
-            .map(|x| x.1);
-        let known = special.is_some_and(|rs| rs.contains(&span.as_str()));
+            .map(|x| x.1.as_slice());
+        let known = special.is_some_and(|rs| rs.iter().any(|r| r == &span));
         // 校 as こ, 台 as たい: heard badly, not read differently.
         if !known && (w.reading.starts_with(&span) || rough(&w.reading) == rough(&span)) {
             continue;

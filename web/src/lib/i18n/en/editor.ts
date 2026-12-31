@@ -168,6 +168,7 @@ export default {
     netease: 'NetEase Cloud Music',
     qq: 'QQ Music',
     kugou: 'Kugou Music',
+    utaten: 'UtaTen',
     embedded: 'Included in file',
     user: 'Entered by hand',
     model: 'Transcribed by model',

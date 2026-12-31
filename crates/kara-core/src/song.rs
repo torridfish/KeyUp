@@ -64,6 +64,7 @@ model! {
         Netease,
         Qq,
         Kugou,
+        Utaten,
         Embedded,
         User,
         Model,

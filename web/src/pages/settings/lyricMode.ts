@@ -4,7 +4,7 @@ import type { DownloadPlan, Lang, ModelInfo } from '@/lib/api';
  * The server only has a list of sources. With an empty list, lyrics are not searched online and the
  * model transcribes them.
  */
-export const SOURCES = ['lrclib', 'amll', 'netease', 'qq', 'kugou'] as const;
+export const SOURCES = ['lrclib', 'amll', 'netease', 'qq', 'kugou', 'utaten'] as const;
 export type LyricMode = 'search' | 'listen';
 export const modeOf = (providers: string[]): LyricMode => (providers.length ? 'search' : 'listen');
 
