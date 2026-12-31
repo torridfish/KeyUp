@@ -27,6 +27,8 @@ jobs:
         working-directory: web
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test -p kara-lyrics --no-default-features --features embed-ja-unidic --locked
+      - run: cargo check -p kara-server --no-default-features --features unidic --locked
 
   # The part that uses the GPU. These Macs are virtual; their GPU can return wrong numbers, which the
   # worker notices. The log says "the worker trusts this GPU" and whether it does.
