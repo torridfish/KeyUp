@@ -542,6 +542,18 @@ mod tests {
     }
 
     #[test]
+    fn song_only_readings_are_offered() {
+        for (text, want) in
+            [("破片を", "かけら"), ("足宛いて", "もが"), ("泥濘む", "ぬかる"), ("彷徨が", "さまよ")]
+        {
+            let c = choices(&[line(text)], Lang::Ja, &[], &[]);
+            let found =
+                c.iter().any(|c| c.readings.iter().any(|r| r.kana == want && r.doubt == 0.0));
+            assert!(found, "{text} as {want}");
+        }
+    }
+
+    #[test]
     fn only_a_clear_answer_counts() {
         let c = &choices(&[line("春風が")], Lang::Ja, &[], &[])[0];
         let i = of(c, "はるかぜ").unwrap();
