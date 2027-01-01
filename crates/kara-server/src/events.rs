@@ -459,6 +459,11 @@ pub async fn native_audio(app: AppState) {
                 if loaded.as_ref() != Some(&item.id) || (divided != plan && phase == RoomPhase::Ready) {
                     if failed.as_ref() == Some(&item.id) && !transport.playing { continue; }
                     failed = None;
+                    // Before loading a different song, stop the engine and discard the old take
+                    // so the previous song cannot keep playing under the new item's name.
+                    if loaded.as_ref().is_some_and(|id| id != &item.id) {
+                        app.services.audio.stop();
+                    }
                     loaded = Some(item.id.clone());
                     sent = None;
                     take.clear();
@@ -519,6 +524,19 @@ pub async fn native_audio(app: AppState) {
                         failed = Some(msg.id);
                         room.lock().broadcast(&ServerMessage::Error { error: e }, false, None);
                     } else {
+                        // Hold the transport until the load finishes: the room clock may have
+                        // started while the download was in progress, so start the song from
+                        // where it was meant to start now instead of partway in.
+                        let now = now_ms();
+                        let mut g = room.lock();
+                        if g.room.phase == RoomPhase::Singing
+                            && g.room.transport.playing
+                            && g.room.current.as_ref().is_some_and(|c| c.id == msg.id)
+                        {
+                            g.room.transport.at = now;
+                            g.changed();
+                        }
+                        drop(g);
                         room.poke.notify_one();
                     }
                 } else {
@@ -532,6 +550,19 @@ pub async fn native_audio(app: AppState) {
             e = rx.recv() => {
                 let e = match e { Ok(e) => e, Err(RecvError::Lagged(_)) => continue, Err(RecvError::Closed) => return };
                 if !app.native_active() { continue; }
+                // While a full load is pending, events still coming from the previous song must
+                // not move the new song's transport, show its pitch or save results for it.
+                if pending.as_ref().is_some_and(|p| p.full)
+                    && matches!(
+                        e,
+                        AudioEvent::Pitch { .. }
+                            | AudioEvent::Live(_)
+                            | AudioEvent::Position { .. }
+                            | AudioEvent::Ended { .. }
+                    )
+                {
+                    continue;
+                }
                 match e {
                     AudioEvent::Pitch { part, frames } => room.lock().broadcast(&ServerMessage::Pitch { member_id: None, part, frames }, true, None),
                     AudioEvent::Live(score) => room.lock().broadcast(&ServerMessage::Live { member_id: None, score }, true, None),
@@ -581,7 +612,13 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         .ensure_optional(&app.library(), &item.song.id, "chart.json")
         .await
         .map_err(|e| e.0)?;
-    let _ = app.media_cache.ensure(&app.library(), &item.song.id, "f0.json").await;
+    // The original vocal pitch only affects the expression score; do not let a stalled source
+    // delay playback, since the result is only an optional extra.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        app.media_cache.ensure(&app.library(), &item.song.id, "f0.json"),
+    )
+    .await;
     let d = dir.clone();
     // The original vocal pitch only affects the expression score; skip it if unreadable.
     let (chart, f0) = tokio::task::spawn_blocking(move || {

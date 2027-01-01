@@ -269,17 +269,31 @@ async fn room_outlines_have_a_deadline_and_remember_failures() {
 /// An audio engine that records calls and can be checked while a load is pending.
 struct LogAudio {
     log: Mutex<Vec<String>>,
+    transports: Mutex<Vec<Transport>>,
     tx: tokio::sync::broadcast::Sender<AudioEvent>,
 }
 impl LogAudio {
     fn new() -> Arc<Self> {
-        Arc::new(Self { log: Default::default(), tx: tokio::sync::broadcast::channel(8).0 })
+        Arc::new(Self {
+            log: Default::default(),
+            transports: Default::default(),
+            tx: tokio::sync::broadcast::channel(8).0,
+        })
     }
     fn add(&self, s: String) {
         self.log.lock().unwrap().push(s);
     }
     fn has(&self, s: &str) -> bool {
         self.log.lock().unwrap().iter().any(|x| x == s)
+    }
+    fn index(&self, s: &str) -> Option<usize> {
+        self.log.lock().unwrap().iter().position(|x| x == s)
+    }
+    fn emit(&self, e: AudioEvent) {
+        let _ = self.tx.send(e);
+    }
+    fn last_transport(&self) -> Option<Transport> {
+        self.transports.lock().unwrap().last().cloned()
     }
     async fn wait_for(&self, s: &str, wait: Duration) -> bool {
         let end = Instant::now() + wait;
@@ -310,7 +324,9 @@ impl NativeAudio for LogAudio {
         self.add(format!("load {}", s.song.id));
         Ok(())
     }
-    fn set_transport(&self, _: &Transport) {}
+    fn set_transport(&self, t: &Transport) {
+        self.transports.lock().unwrap().push(t.clone());
+    }
     fn set_mics(&self, _: &[MicConfig]) {}
     fn stop(&self) {
         self.add("stop".into());
@@ -387,5 +403,227 @@ async fn native_audio_skips_while_media_downloads() {
         "a stale load result was applied after skip: {:?}",
         audio.log.lock().unwrap()
     );
+    s.stop().await;
+}
+
+/// Skipping to a queued remote song stops the old engine, discards the old song's end event,
+/// ignores its live events and holds play until the new song has loaded.
+#[tokio::test]
+async fn native_audio_stops_and_discards_old_song_while_next_downloads() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let instrumental = std::fs::read(lib.join("song-1/instrumental.flac")).unwrap();
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            let instrumental = instrumental.clone();
+            async move {
+                if id == "song-1" && name == "instrumental.flac" {
+                    h.fetch_add(1, SeqCst);
+                    let _ = wait.wait_for(|v| *v).await;
+                    return (StatusCode::OK, instrumental).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let audio = LogAudio::new();
+    let s = start(Opts {
+        dir: Some(dir),
+        native: true,
+        audio: Some(audio.clone()),
+        patch: json!({"party": {"autoplay": true, "start_countdown_s": 0, "show_result_ms": 60000}}),
+        ..Default::default()
+    })
+    .await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-1/instrumental.flac")).unwrap();
+
+    let mut w = s.ws(json!({"kind": "stage", "token": o})).await;
+    w.send(Ws::enqueue("song-0")).await;
+    w.send(Ws::enqueue("song-1")).await;
+    w.room("two songs queued", |r| {
+        r["current"]["song"]["id"] == "song-0"
+            && r["queue"].as_array().is_some_and(|q| q.len() == 1)
+    })
+    .await;
+    w.send(json!({"type": "play"})).await;
+    assert!(
+        audio.wait_for("load song-0", Duration::from_secs(2)).await,
+        "song-0 did not load: {:?}",
+        audio.log.lock().unwrap()
+    );
+    for _ in 0..200 {
+        if audio.last_transport().is_some_and(|t| t.playing) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        audio.last_transport().is_some_and(|t| t.playing),
+        "song-0 is not playing"
+    );
+
+    w.send(json!({"type": "skip"})).await;
+    w.room("song-1 ready", |r| {
+        r["current"]["song"]["id"] == "song-1" && r["phase"] == "ready"
+    })
+    .await;
+    for _ in 0..200 {
+        if hits.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hits.load(SeqCst) >= 1, "song-1 download did not start");
+    assert!(
+        audio.has("stop"),
+        "the old engine was not stopped before the new download: {:?}",
+        audio.log.lock().unwrap()
+    );
+    assert!(
+        audio.index("stop").unwrap() > audio.index("load song-0").unwrap(),
+        "stop did not come after loading song-0: {:?}",
+        audio.log.lock().unwrap()
+    );
+    assert!(!audio.has("load song-1"));
+
+    // Play during the download must be held until load, not start the song partway in.
+    w.send(json!({"type": "play"})).await;
+    let r = w
+        .room("play pressed", |r| r["phase"] == "singing" && r["transport"]["playing"] == true)
+        .await;
+    let at_press = r["transport"]["position_ms"].as_f64().unwrap();
+    assert!(at_press.abs() < 1000.0, "playback started partway in: {at_press}");
+
+    // Give the room clock time to advance, so a stale engine position would be accepted if it
+    // were not ignored while the download is pending.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    audio.emit(AudioEvent::Position { position_ms: 30_000.0, playing: true });
+    audio.emit(AudioEvent::Live(LiveScore {
+        part: Part::A,
+        total: 80.0,
+        combo: 5,
+        last_line: None,
+        techniques: vec![],
+    }));
+    audio.emit(AudioEvent::Pitch { part: Part::A, frames: vec![] });
+    let score: ScoreResult = serde_json::from_value(score(90.0)).unwrap();
+    audio.emit(AudioEvent::Ended {
+        scores: vec![SingerScore { singer: None, part: Part::A, score }],
+        recording: None,
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = s.get("/rooms/local", None).await.1;
+    assert_eq!(r["phase"], "singing", "stale events changed the room: {r}");
+    assert_eq!(r["current"]["song"]["id"], "song-1", "{r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap() < 5000.0,
+        "stale position moved the transport: {r}"
+    );
+
+    let _ = release.send(true);
+    assert!(
+        audio.wait_for("load song-1", Duration::from_secs(3)).await,
+        "song-1 did not load: {:?}",
+        audio.log.lock().unwrap()
+    );
+    let mut r = s.get("/rooms/local", None).await.1;
+    for _ in 0..200 {
+        if r["current"]["song"]["id"] == "song-1"
+            && r["phase"] == "singing"
+            && r["transport"]["playing"] == true
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        r = s.get("/rooms/local", None).await.1;
+    }
+    assert_eq!(
+        (&r["current"]["song"]["id"], &r["phase"], &r["transport"]["playing"]),
+        (&json!("song-1"), &json!("singing"), &json!(true)),
+        "{r}"
+    );
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 1000.0,
+        "resumed song did not start at the beginning: {r}"
+    );
+    let saved = s
+        .app()
+        .db
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM performances WHERE song_id='song-1'", [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(saved, 0, "the old song's end was saved as song-1's result");
+    s.stop().await;
+}
+
+/// The optional pitch file must not delay playback when its remote source stalls.
+#[tokio::test]
+async fn native_audio_load_does_not_wait_for_stalled_optional_pitch() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            async move {
+                if name == "f0.json" {
+                    h.fetch_add(1, SeqCst);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        wait.wait_for(|v| *v),
+                    )
+                    .await;
+                    return (StatusCode::NOT_FOUND, "stalled").into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let audio = LogAudio::new();
+    let s = start(Opts {
+        dir: Some(dir),
+        native: true,
+        audio: Some(audio.clone()),
+        patch: json!({"party": {"autoplay": false}}),
+        ..Default::default()
+    })
+    .await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-0/f0.json")).unwrap();
+
+    let mut w = s.ws(json!({"kind": "stage", "token": o})).await;
+    w.send(Ws::enqueue("song-0")).await;
+    w.room("queued", |r| r["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    let started = Instant::now();
+    w.send(json!({"type": "play"})).await;
+    assert!(
+        audio.wait_for("load song-0", Duration::from_secs(4)).await,
+        "playback waited for the stalled pitch file: {:?}",
+        audio.log.lock().unwrap()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "playback waited for the stalled pitch file: {:?}",
+        started.elapsed()
+    );
+    assert!(hits.load(SeqCst) >= 1, "the optional pitch was not requested");
+    let _ = release.send(true);
     s.stop().await;
 }
