@@ -2146,6 +2146,37 @@ async fn shared_archives_are_rebuilt_after_their_media_is_gone() {
     p.away.stop().await;
 }
 
+/// A cached shared archive is prepared again when a required media file's signature changes
+/// (size or modification time), even if song.json is unchanged.
+#[tokio::test]
+async fn shared_archive_is_rebuilt_when_a_media_signature_changes() {
+    let p = paired().await;
+    assert_eq!(
+        p.home.call(Method::PATCH, "/compute/share", Some(&p.h), json!({"library": true})).await.0,
+        200
+    );
+    let t = token(&p.away);
+    let lib = p.home.dir.join("library");
+    let (status, before) = shared_archive(&p, &t, "song-0").await;
+    assert_eq!(status, 200);
+    assert!(!before.is_empty());
+    // Same length, different content and a new modification time; song.json is untouched.
+    let path = lib.join("song-0/instrumental.flac");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..8].copy_from_slice(b"CHANGED!");
+    std::fs::write(&path, &bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    let (status, after) = shared_archive(&p, &t, "song-0").await;
+    assert_eq!(status, 200);
+    assert!(
+        after.windows(8).any(|w| w == b"CHANGED!"),
+        "the cached archive was not rebuilt after the media signature changed"
+    );
+    p.home.stop().await;
+    p.away.stop().await;
+}
+
 /// A short remote-storage outage while uploading a new song does not make it permanently refused:
 /// the background sync tries again once storage recovers.
 #[tokio::test]
@@ -2210,6 +2241,79 @@ async fn library_uploads_recover_after_a_storage_outage() {
     fail.store(false, SeqCst);
     until("the song is uploaded after recovery", async || {
         listed(&home, &h, "Outage").await.is_some()
+    })
+    .await;
+    home.stop().await;
+    away.stop().await;
+}
+
+/// One song whose media source is unavailable does not block the other songs from being uploaded
+/// to the library in the same sync.
+#[tokio::test]
+async fn library_upload_skips_a_bad_song_and_sends_the_others() {
+    let (home, away) = (start(Opts::default()).await, start(Opts::default()).await);
+    template(&home);
+    template(&away);
+    let ((h, _), (a, _)) = (home.owner().await, away.owner().await);
+    let bad = made(&away, &a, "Bad source").await;
+    // Ensure the bad song comes first in upload order.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let good = made(&away, &a, "Good source").await;
+    let mut files = std::collections::HashMap::new();
+    for id in [&bad, &good] {
+        let dir = away.dir.join("library").join(id);
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().unwrap().is_file() {
+                if id == &good {
+                    files.insert(name.clone(), std::fs::read(e.path()).unwrap());
+                }
+                if name.ends_with(".flac") {
+                    std::fs::remove_file(e.path()).unwrap();
+                }
+            }
+        }
+    }
+    let bad_id = bad.clone();
+    let files = Arc::new(files);
+    let fs = files.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
+            let (bad_id, fs) = (bad_id.clone(), fs.clone());
+            async move {
+                if id == bad_id {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "broken").into_response();
+                }
+                match fs.get(&name) {
+                    Some(b) => (StatusCode::OK, b.clone()).into_response(),
+                    None => (StatusCode::NOT_FOUND, "missing").into_response(),
+                }
+            }
+        }),
+    );
+    let url = serve_router(router).await;
+    let (st, v) = away
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&a),
+            json!({"remote_storage": {"enabled": true, "url": url, "cache_songs": 4}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let at = format!("127.0.0.1:{}", home.port);
+    let (st, v) = join(&away, &a, &home, &h, &at, &["library"], "on_demand").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(away.post("/compute/library/sync", Some(&a), json!({"older": true})).await.0, 200);
+    until("the good song is sent despite the first failing", async || {
+        listed(&home, &h, "Good source").await.is_some()
+    })
+    .await;
+    assert!(listed(&home, &h, "Bad source").await.is_none());
+    until("the unavailable source is reported", async || {
+        away.get("/compute/library", Some(&a)).await.1["error"]["code"] == "source_unavailable"
     })
     .await;
     home.stop().await;

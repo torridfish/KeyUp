@@ -3036,7 +3036,12 @@ impl RoomInner {
 
     /// Pause in place when the audio device is unplugged.
     pub fn pause_for_device(&mut self, now: f64) {
-        if self.room.phase != RoomPhase::Singing || !self.room.transport.playing {
+        if self.room.phase != RoomPhase::Singing {
+            return;
+        }
+        // If the device was lost while loading, do not let the song start by itself.
+        self.load_resume = false;
+        if !self.room.transport.playing {
             return;
         }
         let p = self.position(now);
@@ -3067,11 +3072,17 @@ impl RoomInner {
         let t = &self.room.transport;
         // The stage may have already reported a position after waking.
         let p = if t.playing && t.at < last { t.position_at(last) } else { t.position_ms };
-        if self.room.phase == RoomPhase::Singing && t.playing {
-            self.anchor(p, now);
+        if self.room.phase == RoomPhase::Singing {
+            if t.playing {
+                self.anchor(p, now);
+                if gap.slept {
+                    self.room.transport.playing = false;
+                    self.command_at = now;
+                }
+            }
+            // After sleep, a song that was still loading must not start by itself.
             if gap.slept {
-                self.room.transport.playing = false;
-                self.command_at = now;
+                self.load_resume = false;
             }
         }
         if !gap.slept {

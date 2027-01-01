@@ -43,12 +43,6 @@ pub fn temporary(e: &ApiError) -> bool {
     )
 }
 
-/// A source fetch made by this machine (such as remote media storage) may recover on its own.
-/// Unlike a failed remote job, a failed local fetch must not make an upload permanently refused.
-pub fn temporary_source(e: &ApiError) -> bool {
-    temporary(e) || e.code == ErrorCode::SourceUnavailable
-}
-
 /// Keeps only the site itself: both `100.64.0.2:7800` and `https://home.example.ts.net` work.
 pub fn origin(input: &str) -> SvcResult<String> {
     let bad = |m: &str| ApiError::new(ErrorCode::InvalidInput, m);

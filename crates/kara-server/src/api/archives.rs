@@ -52,8 +52,8 @@ pub struct Skipped {
 /// media has been evicted would silently produce an incomplete `.kara`. Every caller that builds an
 /// archive goes through here: each selected file is fetched (or that song is reported in
 /// `skipped`), and the songs stay held until the returned guards are dropped so eviction cannot
-/// remove a file while the archive is still being streamed. A cover is optional and does not block
-/// an export; a missing chart/f0 that the song claims to have does.
+/// remove a file while the archive is still being streamed. A cover and a missing `f0.json` are
+/// optional and do not block an export; a chart that the song claims to have does.
 pub(crate) async fn export_held(
     db: &crate::db::Db,
     cache: &crate::media_cache::MediaCache,
@@ -104,7 +104,7 @@ async fn prepare_song(
     let holds = vec![cache.hold(id)];
     let needed = [
         ("chart.json", song.readiness.lyrics || song.readiness.timing || song.readiness.melody),
-        ("f0.json", song.readiness.melody),
+        ("f0.json", false),
     ];
     for (name, required) in needed {
         match cache.ensure(lib, id, name).await {
@@ -116,13 +116,12 @@ async fn prepare_song(
                     ));
                 }
             }
-            Err(e) if e.0.code == ErrorCode::NotFound => {
-                if required {
-                    return Err(AppError::new(
-                        ErrorCode::NotFound,
-                        format!("cannot export: {name} is missing and cannot be fetched"),
-                    ));
-                }
+            Err(e) if !required && e.0.code == ErrorCode::NotFound => {}
+            Err(e) if required && e.0.code == ErrorCode::NotFound => {
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot export: {name} is missing and cannot be fetched"),
+                ));
             }
             Err(e) => return Err(e),
         }

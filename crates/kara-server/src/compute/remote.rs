@@ -327,12 +327,7 @@ impl Remote {
             }
         }
         for (id, hold) in resume {
-            // A redo job handed to another computer needs the original recording again after a
-            // restart; take the hold back before it runs so eviction cannot remove it.
-            if hold {
-                self.resume_original_hold(&id).await;
-            }
-            self.spawn(id);
+            self.spawn_resumed(id, hold);
         }
         self.catch_up().await;
         self.resume_sync().await;
@@ -496,6 +491,18 @@ impl Remote {
     fn spawn(&self, id: Id) {
         if let Some(me) = self.arc() {
             tokio::spawn(async move { me.run(&id).await });
+        }
+    }
+    /// Spawns a job restored after a restart. A redo job handed to another computer needs the
+    /// original recording again; fetch it inside the task so a slow source cannot delay startup.
+    fn spawn_resumed(&self, id: Id, hold: bool) {
+        if let Some(me) = self.arc() {
+            tokio::spawn(async move {
+                if hold {
+                    me.resume_original_hold(&id).await;
+                }
+                me.run(&id).await;
+            });
         }
     }
     async fn run(&self, id: &str) {

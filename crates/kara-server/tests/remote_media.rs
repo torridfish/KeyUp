@@ -229,6 +229,31 @@ async fn export_fails_when_a_claimed_chart_is_missing() {
     s.stop().await;
 }
 
+/// A missing f0.json is optional: a chart with notes is enough to export a song.
+#[tokio::test]
+async fn export_accepts_a_missing_f0() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    std::fs::remove_file(lib.join("song-0/f0.json")).unwrap();
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    let (st, e) = s
+        .post(
+            "/songs/export",
+            Some(&o),
+            json!({"song_ids": ["song-0"], "playlist_id": null, "video": false, "original": false}),
+        )
+        .await;
+    assert_eq!(st, 201, "{e}");
+    assert!(e["skipped"].as_array().unwrap().is_empty(), "{e}");
+    let u = e["download_url"].as_str().unwrap().strip_prefix("/api/v1").unwrap();
+    let r = s.req(Method::GET, u).bearer_auth(&o).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(!r.bytes().await.unwrap().is_empty());
+    s.stop().await;
+}
+
 /// One slow remote chart fetch must not hold the global chart lock while another song is edited.
 #[tokio::test]
 async fn remote_chart_fetch_does_not_hold_the_chart_lock() {
@@ -1250,7 +1275,7 @@ async fn room_outlines_remember_missing_chart_as_failure() {
 }
 
 /// Many uncached duet songs share one deadline, so one room action does not wait for each song in
-/// turn, and all the failed charts are remembered together.
+/// turn, and only the charts that were actually requested are remembered as failed.
 #[tokio::test]
 async fn room_outlines_many_stalled_songs_share_one_deadline() {
     let s =
@@ -1275,16 +1300,18 @@ async fn room_outlines_many_stalled_songs_share_one_deadline() {
     let (release, eventually) = tokio::sync::watch::channel(false);
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
+    let asked = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let a = asked.clone();
     let c0 = chart0.clone();
     let router = Router::new().route(
         "/{id}/{name}",
-        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
             let mut wait = eventually.clone();
-            let h = h.clone();
-            let c0 = c0.clone();
+            let (h, a, c0) = (h.clone(), a.clone(), c0.clone());
             async move {
                 if name == "chart.json" {
                     h.fetch_add(1, SeqCst);
+                    *a.lock().unwrap().entry(id).or_default() += 1;
                     if tokio::time::timeout(Duration::from_secs(4), wait.wait_for(|v| *v))
                         .await
                         .is_err()
@@ -1308,16 +1335,30 @@ async fn room_outlines_many_stalled_songs_share_one_deadline() {
         elapsed < Duration::from_secs(3),
         "one action waited for every song in turn: {elapsed:?}"
     );
-    let n = hits.load(SeqCst);
+    let first = asked.lock().unwrap().clone();
+    assert!(!first.is_empty());
+    assert!(first.len() <= 4, "more charts were requested than there are slots: {first:?}");
+    let before = hits.load(SeqCst);
     let started = Instant::now();
     let outlines = s.app().outlines(songs).await;
     assert!(outlines.is_empty());
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "failed charts were requested again: {:?}",
+        started.elapsed() < Duration::from_secs(3),
+        "failed charts were waited on one by one: {:?}",
         started.elapsed()
     );
-    assert_eq!(hits.load(SeqCst), n, "all failed charts were remembered");
+    let after = asked.lock().unwrap().clone();
+    for (id, n) in &first {
+        assert_eq!(
+            after.get(id).copied().unwrap_or(0),
+            *n,
+            "a failed chart was requested again: {id}"
+        );
+    }
+    assert!(
+        hits.load(SeqCst) > before,
+        "songs that never got a slot were not tried in the next round"
+    );
     let _ = release.send(true);
     tokio::time::sleep(Duration::from_millis(200)).await;
     s.stop().await;

@@ -398,11 +398,16 @@ impl App {
                 let cache = &self.media_cache;
                 // One deadline for the whole batch, so many songs cannot multiply the wait.
                 let deadline = tokio::time::Instant::now() + OUTLINE_FETCH_WAIT;
-                let results: Vec<(Id, bool)> =
+                let results: Vec<(Id, Option<bool>)> =
                     futures_util::stream::iter(waiting.into_iter().map(|s| {
                         let lib = lib.clone();
                         let id = s.id;
                         async move {
+                            // A song still waiting for a slot when the deadline passes was not
+                            // requested; do not remember it as failed.
+                            if tokio::time::Instant::now() >= deadline {
+                                return (id, None);
+                            }
                             // A missing chart (404) is a failure too, so it is not requested again
                             // by every following room action.
                             let r = tokio::time::timeout_at(
@@ -411,7 +416,7 @@ impl App {
                             )
                             .await;
                             let ok = matches!(r, Ok(Ok(_)));
-                            (id, ok)
+                            (id, Some(ok))
                         }
                     }))
                     .buffer_unordered(OUTLINE_FETCH_CONCURRENCY)
@@ -419,11 +424,15 @@ impl App {
                     .await;
                 let mut failed = self.outline_failures.lock().unwrap_or_else(|e| e.into_inner());
                 let at = now_ms();
-                for (id, ok) in results {
-                    if ok {
-                        failed.remove(&id);
-                    } else {
-                        failed.insert(id, at);
+                for (id, outcome) in results {
+                    match outcome {
+                        Some(true) => {
+                            failed.remove(&id);
+                        }
+                        Some(false) => {
+                            failed.insert(id, at);
+                        }
+                        None => {}
                     }
                 }
             }

@@ -14,7 +14,7 @@
 //! downloaded.
 use super::{
     SongList, SongRef, Stored,
-    client::{self, Host, temporary, temporary_source},
+    client::{self, Host, temporary},
     remote::Remote,
     revision,
     sync::have,
@@ -41,6 +41,10 @@ use tokio_util::sync::CancellationToken;
 const EVERY: Duration = Duration::from_secs(15);
 /// During background downloads, check back this often for new songs to send.
 const TURN: Duration = Duration::from_secs(30);
+/// First delay before retrying a song whose upload failed because its source was unavailable.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// Longest delay between retries of the same song.
+const RETRY_MAX: Duration = Duration::from_secs(600);
 const MAX_COVER: usize = 10 << 20;
 /// Songs just downloaded or just played are not cleaned up within this period.
 const JUST_GOT_MS: f64 = 600_000.0;
@@ -60,6 +64,8 @@ pub struct Library {
     known: Mutex<String>,
     /// Songs that were sent and not accepted by the other side; not retried during this run.
     refused: Mutex<HashSet<Id>>,
+    /// Songs whose upload failed because their source was unavailable, and when to try again.
+    retries: Mutex<HashMap<Id, (Instant, Duration)>>,
     /// Only one fetch of the same song at a time.
     busy: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     /// Number of downloads users are waiting for. Background downloads give way.
@@ -77,6 +83,10 @@ impl Library {
         let mut g = lock(&self.used);
         g.retain(|_, t| t.elapsed() < JUST_USED);
         g.insert(id.into(), Instant::now());
+    }
+    /// When the next deferred upload is due, if any.
+    fn next_retry(&self) -> Option<Instant> {
+        lock(&self.retries).values().map(|(at, _)| *at).min()
     }
 }
 #[derive(Default, Clone)]
@@ -245,7 +255,11 @@ impl Remote {
                     if more {
                         continue;
                     }
-                    EVERY
+                    let retry = self
+                        .library
+                        .next_retry()
+                        .map(|at| at.saturating_duration_since(Instant::now()));
+                    retry.map_or(EVERY, |d| d.clamp(Duration::from_millis(50), EVERY))
                 }
                 Err(e) => {
                     // For problems such as a full disk, look again later; the other side still
@@ -549,8 +563,13 @@ impl Remote {
         let work: HashSet<Id> =
             self.jobs().await.into_iter().filter(active).filter_map(|j| j.song_id).collect();
         let list: Vec<(Id, String, String)> = self.read(move |c| Ok(c.prepare(&format!("SELECT id,json_extract(json,'$.title'),json_extract(json,'$.artist') {UNSENT} AND added_at>=?1 ORDER BY added_at"))?.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)).await?;
+        let ids: HashSet<Id> = list.iter().map(|(id, _, _)| id.clone()).collect();
+        lock(&self.library.retries).retain(|id, _| ids.contains(id));
         for (id, title, artist) in list {
             if work.contains(&id) || lock(&self.library.refused).contains(&id) {
+                continue;
+            }
+            if lock(&self.library.retries).get(&id).is_some_and(|(at, _)| *at > Instant::now()) {
                 continue;
             }
             self.moving(&title, true, 0.0);
@@ -597,15 +616,29 @@ impl Remote {
             .await;
             lock(&self.library.view).now = None;
             match sent {
-                Ok(_) => tracing::info!(song = %id, "stored in the library"),
+                Ok(_) => {
+                    lock(&self.library.retries).remove(&id);
+                    tracing::info!(song = %id, "stored in the library");
+                }
+                // A source can be unavailable for a lasting reason too (wrong size, invalid
+                // metadata, no source configured); skip this song for this round and try it again
+                // after a delay, without blocking the others.
+                Err(e) if e.code == ErrorCode::SourceUnavailable => {
+                    tracing::warn!("store {id} in the library: {e}");
+                    lock(&self.library.view).error = Some(e);
+                    let mut g = lock(&self.library.retries);
+                    let wait = g.get(&id).map_or(RETRY_FIRST, |(_, w)| (*w * 2).min(RETRY_MAX));
+                    g.insert(id, (Instant::now() + wait, wait));
+                }
                 Err(e)
-                    if temporary_source(&e)
+                    if temporary(&e)
                         || matches!(e.code, ErrorCode::Unauthorized | ErrorCode::DiskFull) =>
                 {
                     return Err(e);
                 }
                 Err(e) => {
                     tracing::warn!("store {id} in the library: {e}");
+                    lock(&self.library.retries).remove(&id);
                     lock(&self.library.refused).insert(id);
                     lock(&self.library.view).error = Some(e);
                 }
@@ -868,6 +901,7 @@ impl Remote {
     /// The user pressed retry: ones not accepted before are sent again too.
     pub fn retry_library(&self) {
         lock(&self.library.refused).clear();
+        lock(&self.library.retries).clear();
         self.library.poke.notify_one();
     }
     /// The song library was changed or disconnected. Songs with only an index entry are removed
@@ -878,6 +912,7 @@ impl Remote {
             *lock(&self.library.view) = View::default();
             lock(&self.library.known).clear();
             lock(&self.library.refused).clear();
+            lock(&self.library.retries).clear();
             lock(&self.library.changing).clear();
             let ids = self
                 .write(|c| {

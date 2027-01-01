@@ -65,9 +65,14 @@ struct Ready {
     stamp: Option<std::time::SystemTime>,
     etag: String,
     used: Instant,
-    /// Media files referenced by the cached archive, checked before reuse. The media cache is free
-    /// to evict them when no download is active; when one is gone the archive is prepared again.
-    required: Vec<String>,
+    /// Media files referenced by the cached archive, with the size and modification time they had
+    /// when it was prepared. The archive streams from these files directly, so a missing or
+    /// refetched (changed signature) file makes it stale and it has to be prepared again.
+    required: Vec<(String, FileSig)>,
+}
+type FileSig = (u64, Option<std::time::SystemTime>);
+fn file_sig(path: &std::path::Path) -> Option<FileSig> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 type Modified = [Option<std::time::SystemTime>; 2];
 #[derive(Default)]
@@ -510,7 +515,7 @@ pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
         let stale = g.get(song).is_some_and(|r| {
             r.used.elapsed() >= EXPORT_KEEP
                 || r.stamp != stamp
-                || !r.required.iter().all(|n| dir.join(n).is_file())
+                || r.required.iter().any(|(n, sig)| file_sig(&dir.join(n)).as_ref() != Some(sig))
         });
         if stale {
             g.remove(song);
@@ -538,15 +543,9 @@ pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
         video: true,
         original: true,
     };
-    let required: Vec<String> = meta
+    let names: Vec<String> = meta
         .as_ref()
-        .map(|s| {
-            let cover = s.cover.as_ref().map(|c| c.path.as_str());
-            kara_pipeline::archive::export_asset_names(s, &opts)
-                .into_iter()
-                .filter(|n| cover != Some(n.as_str()))
-                .collect()
-        })
+        .map(|s| kara_pipeline::archive::export_asset_names(s, &opts))
         .unwrap_or_default();
     let (d, holds) = crate::api::archives::export_held(
         &app.db,
@@ -561,6 +560,10 @@ pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
     if let Some((_, e)) = d.skipped.first() {
         return Err(AppError(e.clone()));
     }
+    // Capture the signature of each required file after fetching, so a later eviction and fetch
+    // (which changes its modification time) invalidates the cached archive.
+    let required: Vec<(String, FileSig)> =
+        names.into_iter().filter_map(|n| file_sig(&dir.join(&n)).map(|sig| (n, sig))).collect();
     let etag = format!("\"{}\"", hex(&random_bytes::<12>()));
     let mut g = lock(&app.share.exports);
     g.retain(|_, r| r.used.elapsed() < EXPORT_KEEP);
