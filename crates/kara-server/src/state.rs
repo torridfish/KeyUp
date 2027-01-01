@@ -268,6 +268,22 @@ impl App {
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new.clone());
         if old.remote_storage != new.remote_storage {
             self.storage_sync.reset();
+            let old_id = crate::storage_sync::active_identity(
+                &old.remote_storage,
+                self.cfg.media_cache.clone(),
+            );
+            let new_id = crate::storage_sync::active_identity(
+                &new.remote_storage,
+                self.cfg.media_cache.clone(),
+            );
+            if old_id != new_id {
+                // Baselines describe one remote; a different remote or mode starts fresh.
+                let _ = tokio::fs::remove_file(
+                    std::path::Path::new(&new.library_path)
+                        .join(crate::storage_sync::MANIFEST_FILE),
+                )
+                .await;
+            }
             self.media_cache.set_config(crate::config::media_cache_config(
                 &new.remote_storage,
                 self.cfg.media_cache.clone(),

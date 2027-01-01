@@ -6,17 +6,18 @@
 //! blocking pool, and songs are processed with bounded concurrency so a large library cannot
 //! stall the event loop.
 use crate::{
+    config::MediaCacheConfig,
     error::{ApiResult, AppError},
     library,
     remote_storage::{
-        MAX_METADATA_BYTES, RemoteEntry, RemoteStorageConfig, StorageAdapter, StorageCapabilities,
-        active_config, adapter_with_client, client,
+        MAX_METADATA_BYTES, PutCondition, RemoteEntry, RemoteStorageConfig, StorageAdapter,
+        StorageCapabilities, active_config, adapter_with_client, client,
     },
     state::{App, AppState},
     util::{is_id, now_ms, write_atomic},
 };
 use futures_util::stream::{self, StreamExt};
-use kara_core::{Chart, F0Track, RemoteStorageMode, Song};
+use kara_core::{Chart, ErrorCode, F0Track, RemoteStorageMode, RemoteStorageSettings, Song};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,9 +33,11 @@ const CONCURRENCY: usize = 4;
 const METADATA_FILES: [&str; 3] = ["song.json", "chart.json", "f0.json"];
 /// A small tolerance for comparing timestamps that may have second precision on the server.
 const MTIME_TOLERANCE_MS: f64 = 2000.0;
-/// With no saved baseline, a difference smaller than this is considered ambiguous.
-const NEWER_TOLERANCE_MS: f64 = 100.0;
-const MANIFEST_FILE: &str = ".remote-sync.json";
+/// With no saved baseline, smaller timestamp differences are too ambiguous to choose a side.
+/// HTTP dates have one-second precision and clocks may differ, so this is at least as wide as the
+/// comparison tolerance used once a baseline exists.
+const NEWER_TOLERANCE_MS: f64 = MTIME_TOLERANCE_MS;
+pub(crate) const MANIFEST_FILE: &str = ".remote-sync.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct LocalStamp {
@@ -57,26 +60,71 @@ struct Baseline {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Manifest {
+    /// Normalized URL of the remote these baselines were recorded against. A manifest that
+    /// belongs to another remote is discarded instead of being applied to the new one.
+    #[serde(default)]
+    remote: Option<String>,
     #[serde(default)]
     files: BTreeMap<String, BTreeMap<String, Baseline>>,
 }
 
 impl Manifest {
-    fn load(lib: &Path) -> Self {
+    fn load(lib: &Path, remote: &str) -> Self {
         let path = lib.join(MANIFEST_FILE);
-        match fs::read(&path) {
+        let mut manifest: Manifest = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 tracing::warn!("remote sync manifest is damaged, starting fresh: {e}");
                 Manifest::default()
             }),
             Err(_) => Manifest::default(),
+        };
+        if manifest.remote.as_deref() != Some(remote) {
+            if manifest.remote.is_some() || !manifest.files.is_empty() {
+                tracing::info!("remote storage changed, discarding sync baselines");
+            }
+            manifest = Manifest { remote: Some(remote.to_owned()), files: BTreeMap::new() };
+            if let Err(e) = manifest.save(lib) {
+                tracing::warn!("reset remote sync manifest: {e}");
+            }
         }
+        manifest
     }
     fn save(&self, lib: &Path) -> ApiResult<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         write_atomic(&lib.join(MANIFEST_FILE), &bytes)?;
         Ok(())
     }
+}
+
+/// Stable identity of a remote for baseline bookkeeping: normalized URL without credentials,
+/// query or fragment, with the scheme and host case-folded and default port dropped.
+fn remote_identity(cfg: &RemoteStorageConfig) -> String {
+    let base = cfg.url.trim().trim_end_matches('/');
+    match url::Url::parse(base) {
+        Ok(u) => {
+            let mut out = String::new();
+            out.push_str(&u.scheme().to_ascii_lowercase());
+            out.push_str("://");
+            if let Some(host) = u.host_str() {
+                out.push_str(&host.to_ascii_lowercase());
+            }
+            if let Some(port) = u.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            out.push_str(u.path().trim_end_matches('/'));
+            out
+        }
+        Err(_) => base.to_owned(),
+    }
+}
+
+/// Identity of the active remote settings, if any. Used to drop stale baselines when the remote
+/// changes.
+pub(crate) fn active_identity(
+    settings: &RemoteStorageSettings,
+    fallback: Option<MediaCacheConfig>,
+) -> Option<String> {
+    active_config(settings, fallback).map(|cfg| remote_identity(&cfg))
 }
 
 /// Per-song outcome included in reports.
@@ -362,23 +410,13 @@ async fn local_song_ids(lib: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
-async fn remote_song_ids(adapter: &Arc<dyn StorageAdapter>) -> Vec<String> {
-    match adapter.list("").await {
-        Ok(entries) => {
-            let mut ids: Vec<String> = entries
-                .into_iter()
-                .filter(|e| e.is_dir && is_id(&e.name))
-                .map(|e| e.name)
-                .collect();
-            ids.sort();
-            ids.dedup();
-            ids
-        }
-        Err(e) => {
-            tracing::debug!("remote storage listing is unavailable: {e}");
-            vec![]
-        }
-    }
+async fn remote_song_ids(adapter: &Arc<dyn StorageAdapter>) -> ApiResult<Vec<String>> {
+    let entries = adapter.list("").await?;
+    let mut ids: Vec<String> =
+        entries.into_iter().filter(|e| e.is_dir && is_id(&e.name)).map(|e| e.name).collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 async fn remote_file(
@@ -405,43 +443,124 @@ async fn ensure_remote_dir(
     Ok(())
 }
 
+fn usable_etag(etag: Option<&str>) -> Option<String> {
+    let etag = etag?.trim().trim_matches('"');
+    if etag.is_empty() || etag.starts_with("W/") || etag.starts_with("w/") {
+        return None;
+    }
+    Some(etag.to_owned())
+}
+
+/// Precondition for an upload based on what the sync last saw on the remote.
+fn put_condition(remote: Option<&RemoteEntry>) -> PutCondition {
+    match remote {
+        None => PutCondition::Create,
+        Some(entry) => match usable_etag(entry.etag.as_deref()) {
+            Some(etag) => PutCondition::IfMatch(etag),
+            None => PutCondition::Any,
+        },
+    }
+}
+
+enum LocalMetadataWrite {
+    Written(LocalStamp),
+    Changed(Option<LocalStamp>),
+    Invalid,
+}
+
+/// Replace a local metadata file only if it still has the expected stamp. Runs on the blocking
+/// pool while the caller holds `package_lock`, so song edits and downloads serialize.
+fn replace_metadata_file(
+    file: &Path,
+    dir: &Path,
+    name: &str,
+    id: &str,
+    bytes: &[u8],
+    expected_local: Option<LocalStamp>,
+) -> std::io::Result<LocalMetadataWrite> {
+    let current = match fs::metadata(file) {
+        Ok(meta) => local_stamp_from_meta(&meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if current != expected_local {
+        return Ok(LocalMetadataWrite::Changed(current));
+    }
+    if !validate_metadata(name, bytes, id) {
+        return Ok(LocalMetadataWrite::Invalid);
+    }
+    fs::create_dir_all(dir)?;
+    write_atomic(file, bytes)?;
+    let stamp = fs::metadata(file).ok().and_then(|m| local_stamp_from_meta(&m));
+    match stamp {
+        Some(stamp) => Ok(LocalMetadataWrite::Written(stamp)),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "downloaded file disappeared after writing",
+        )),
+    }
+}
+
+enum MetadataDownload {
+    Downloaded,
+    Missing,
+    LocalChanged,
+}
+
 async fn download_metadata(
+    app: &App,
     adapter: &Arc<dyn StorageAdapter>,
     lib: &Path,
     outcome: &mut SongOutcome,
     id: &str,
     name: &str,
     remote: &RemoteEntry,
-) -> ApiResult<Option<LocalStamp>> {
+    expected_local: Option<LocalStamp>,
+) -> ApiResult<MetadataDownload> {
     let path = format!("{id}/{name}");
     let Some(bytes) = adapter.get_bytes(&path, MAX_METADATA_BYTES).await? else {
-        return Ok(None);
+        return Ok(MetadataDownload::Missing);
     };
     let dir = lib.join(id);
     let file = dir.join(name);
     let name_owned = name.to_owned();
     let id_owned = id.to_owned();
-    let bytes_clone = bytes.clone();
     let file_for_write = file.clone();
-    tokio::task::spawn_blocking(move || -> ApiResult<()> {
-        if !validate_metadata(&name_owned, &bytes_clone, &id_owned) {
-            return Err(AppError::new(
-                kara_core::ErrorCode::SourceUnavailable,
-                "remote storage returned invalid metadata",
-            ));
-        }
-        fs::create_dir_all(&dir).map_err(AppError::internal)?;
-        write_atomic(&file_for_write, &bytes_clone).map_err(AppError::internal)?;
-        Ok(())
+    let dir_owned = dir.clone();
+    // Inspect the local file and replace it under the same lock that guards song edits, so an
+    // edit made while the download was in flight is not overwritten.
+    let _guard = app.package_lock.lock().await;
+    let result = tokio::task::spawn_blocking(move || {
+        replace_metadata_file(
+            &file_for_write,
+            &dir_owned,
+            &name_owned,
+            &id_owned,
+            &bytes,
+            expected_local,
+        )
     })
     .await
     .map_err(AppError::internal)??;
-    let stamp = local_stamp(&file).await;
-    if let Some(local) = stamp.clone() {
-        outcome.updates.insert(name.to_owned(), Baseline { local, remote: remote_stamp(remote) });
+    drop(_guard);
+    match result {
+        LocalMetadataWrite::Changed(current) => {
+            outcome.conflict(name, "local file changed while downloading", current, Some(remote));
+            Ok(MetadataDownload::LocalChanged)
+        }
+        LocalMetadataWrite::Invalid => Err(AppError::new(
+            ErrorCode::SourceUnavailable,
+            "remote storage returned invalid metadata",
+        )),
+        LocalMetadataWrite::Written(local) => {
+            outcome.updates.insert(
+                name.to_owned(),
+                Baseline { local: local.clone(), remote: remote_stamp(remote) },
+            );
+            outcome.result.downloaded.push(name.to_owned());
+            Ok(MetadataDownload::Downloaded)
+        }
     }
-    outcome.result.downloaded.push(name.to_owned());
-    Ok(stamp)
 }
 
 async fn upload_metadata(
@@ -451,18 +570,19 @@ async fn upload_metadata(
     id: &str,
     name: &str,
     dir_ready: &mut bool,
+    condition: PutCondition,
 ) -> ApiResult<()> {
     let file = lib.join(id).join(name);
     let local = local_stamp(&file).await.ok_or_else(|| AppError::not_found("file"))?;
     if local.bytes > MAX_METADATA_BYTES {
         return Err(AppError::new(
-            kara_core::ErrorCode::SourceUnavailable,
+            ErrorCode::SourceUnavailable,
             "local metadata is too large to upload",
         ));
     }
     let bytes = tokio::fs::read(&file).await.map_err(AppError::internal)?;
     ensure_remote_dir(adapter, id, dir_ready).await?;
-    adapter.put_bytes(&format!("{id}/{name}"), bytes).await?;
+    adapter.put_bytes(&format!("{id}/{name}"), bytes, condition).await?;
     let remote = adapter.stat(&format!("{id}/{name}")).await?.unwrap_or_else(|| RemoteEntry {
         name: name.to_owned(),
         path: format!("{id}/{name}"),
@@ -512,32 +632,60 @@ async fn process_song(
         };
         let path = format!("{id}/{name}");
 
-        match (local, remote) {
+        match (local.clone(), remote.clone()) {
             (Some(local), None) => {
                 // Local file is missing remotely.
                 if mode.uploads() {
-                    if let Err(e) =
-                        upload_metadata(&adapter, &lib, &mut outcome, &id, name, &mut dir_ready)
-                            .await
+                    match upload_metadata(
+                        &adapter,
+                        &lib,
+                        &mut outcome,
+                        &id,
+                        name,
+                        &mut dir_ready,
+                        put_condition(None),
+                    )
+                    .await
                     {
-                        outcome.error(Some(name), format!("upload failed: {e}"));
+                        Ok(()) => {}
+                        Err(e) if e.0.code == ErrorCode::Conflict => {
+                            outcome.conflict(
+                                name,
+                                "remote file appeared while uploading",
+                                Some(local),
+                                None,
+                            );
+                        }
+                        Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                     }
                 } else {
                     outcome.result.skipped.push(name.to_owned());
                 }
-                let _ = local;
             }
             (None, Some(remote)) => {
                 // Remote file is missing locally.
                 if mode.downloads() {
-                    match download_metadata(&adapter, &lib, &mut outcome, &id, name, &remote).await
+                    match download_metadata(
+                        &app,
+                        &adapter,
+                        &lib,
+                        &mut outcome,
+                        &id,
+                        name,
+                        &remote,
+                        None,
+                    )
+                    .await
                     {
-                        Ok(Some(_)) => {
+                        Ok(MetadataDownload::Downloaded) => {
                             if name == "song.json" {
                                 downloaded_song = true;
                             }
                         }
-                        Ok(None) => outcome.result.skipped.push(name.to_owned()),
+                        Ok(MetadataDownload::Missing) => {
+                            outcome.result.skipped.push(name.to_owned());
+                        }
+                        Ok(MetadataDownload::LocalChanged) => {}
                         Err(e) => outcome.error(Some(name), format!("download failed: {e}")),
                     }
                 } else {
@@ -555,14 +703,10 @@ async fn process_song(
                 if let Some(base) = &base {
                     local_changed = base.local != local;
                     remote_changed = !remote_same(&base.remote, &remote_cur);
-                }
-                if let Some(base) = &base
-                    && !local_changed
-                    && !remote_changed
-                {
-                    outcome.result.skipped.push(name.to_owned());
-                    let _ = base;
-                    continue;
+                    if !local_changed && !remote_changed {
+                        outcome.result.skipped.push(name.to_owned());
+                        continue;
+                    }
                 }
 
                 // Verify content before deciding anything that could overwrite a file.
@@ -574,21 +718,41 @@ async fn process_song(
                         continue;
                     }
                 };
-                if remote_bytes.is_none() {
-                    // The file disappeared between listing and fetching.
-                    if mode.uploads() {
-                        if let Err(e) =
-                            upload_metadata(&adapter, &lib, &mut outcome, &id, name, &mut dir_ready)
-                                .await
-                        {
-                            outcome.error(Some(name), format!("upload failed: {e}"));
+                let remote_bytes = match remote_bytes {
+                    Some(b) => b,
+                    None => {
+                        // The file disappeared between listing and fetching.
+                        if mode.uploads() {
+                            match upload_metadata(
+                                &adapter,
+                                &lib,
+                                &mut outcome,
+                                &id,
+                                name,
+                                &mut dir_ready,
+                                PutCondition::Create,
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(e) if e.0.code == ErrorCode::Conflict => {
+                                    outcome.conflict(
+                                        name,
+                                        "remote file appeared while uploading",
+                                        Some(local),
+                                        None,
+                                    );
+                                }
+                                Err(e) => {
+                                    outcome.error(Some(name), format!("upload failed: {e}"));
+                                }
+                            }
+                        } else {
+                            outcome.result.skipped.push(name.to_owned());
                         }
-                    } else {
-                        outcome.result.skipped.push(name.to_owned());
+                        continue;
                     }
-                    continue;
-                }
-                let remote_bytes = remote_bytes.unwrap();
+                };
                 let local_bytes = match tokio::fs::read(&local_path).await {
                     Ok(b) => b,
                     Err(e) => {
@@ -596,10 +760,12 @@ async fn process_song(
                         continue;
                     }
                 };
-                let same = local_bytes == remote_bytes;
-                if same {
+                if local_bytes == remote_bytes {
                     outcome.result.skipped.push(name.to_owned());
-                    outcome.updates.insert(name.to_owned(), Baseline { local, remote: remote_cur });
+                    outcome.updates.insert(
+                        name.to_owned(),
+                        Baseline { local: local.clone(), remote: remote_cur },
+                    );
                     continue;
                 }
 
@@ -615,9 +781,18 @@ async fn process_song(
                         );
                         continue;
                     } else if local_changed {
+                        // Never upload during prefetch, and never download during upload-only.
+                        if !mode.uploads() {
+                            outcome.result.skipped.push(name.to_owned());
+                            continue;
+                        }
                         should_download = false;
                         should_upload = true;
                     } else if remote_changed {
+                        if !mode.downloads() {
+                            outcome.result.skipped.push(name.to_owned());
+                            continue;
+                        }
                         should_download = true;
                         should_upload = false;
                     } else {
@@ -631,26 +806,26 @@ async fn process_song(
                         continue;
                     }
                 } else {
-                    // No saved baseline: determine direction from timestamps, using size and
-                    // revision information already obtained above.
+                    // No saved baseline: only a clear timestamp difference chooses a side. Small
+                    // differences are ambiguous because HTTP dates have second precision and
+                    // remote modification times can reflect upload time rather than edit time.
                     let local_ms = local.modified_ns as f64 / 1_000_000.0;
                     match remote.modified_ms {
                         Some(remote_ms) => {
                             if remote_ms > local_ms + NEWER_TOLERANCE_MS {
-                                should_download = mode.downloads();
-                                should_upload = !mode.downloads() && false;
                                 if !mode.downloads() {
                                     outcome.result.skipped.push(name.to_owned());
                                     continue;
                                 }
+                                should_download = true;
+                                should_upload = false;
                             } else if local_ms > remote_ms + NEWER_TOLERANCE_MS {
-                                if mode.uploads() {
-                                    should_upload = true;
-                                    should_download = false;
-                                } else {
+                                if !mode.uploads() {
                                     outcome.result.skipped.push(name.to_owned());
                                     continue;
                                 }
+                                should_upload = true;
+                                should_download = false;
                             } else {
                                 outcome.conflict(
                                     name,
@@ -674,22 +849,51 @@ async fn process_song(
                 }
 
                 if should_download {
-                    match download_metadata(&adapter, &lib, &mut outcome, &id, name, &remote).await
+                    match download_metadata(
+                        &app,
+                        &adapter,
+                        &lib,
+                        &mut outcome,
+                        &id,
+                        name,
+                        &remote,
+                        Some(local),
+                    )
+                    .await
                     {
-                        Ok(Some(_)) => {
+                        Ok(MetadataDownload::Downloaded) => {
                             if name == "song.json" {
                                 downloaded_song = true;
                             }
                         }
-                        Ok(None) => outcome.result.skipped.push(name.to_owned()),
+                        Ok(MetadataDownload::Missing) => {
+                            outcome.result.skipped.push(name.to_owned());
+                        }
+                        Ok(MetadataDownload::LocalChanged) => {}
                         Err(e) => outcome.error(Some(name), format!("download failed: {e}")),
                     }
                 } else if should_upload {
-                    if let Err(e) =
-                        upload_metadata(&adapter, &lib, &mut outcome, &id, name, &mut dir_ready)
-                            .await
+                    match upload_metadata(
+                        &adapter,
+                        &lib,
+                        &mut outcome,
+                        &id,
+                        name,
+                        &mut dir_ready,
+                        put_condition(Some(&remote)),
+                    )
+                    .await
                     {
-                        outcome.error(Some(name), format!("upload failed: {e}"));
+                        Ok(()) => {}
+                        Err(e) if e.0.code == ErrorCode::Conflict => {
+                            outcome.conflict(
+                                name,
+                                "remote file changed while uploading",
+                                Some(local),
+                                Some(&remote),
+                            );
+                        }
+                        Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                     }
                 } else {
                     outcome.result.skipped.push(name.to_owned());
@@ -747,8 +951,20 @@ async fn process_song(
                     outcome.error(Some(&name), format!("could not create the remote folder: {e}"));
                     continue;
                 }
-                match adapter.put_file(&format!("{id}/{name}"), &local_path).await {
+                match adapter
+                    .put_file(&format!("{id}/{name}"), &local_path, PutCondition::Create)
+                    .await
+                {
                     Ok(()) => outcome.result.uploaded.push(name),
+                    Err(e) if e.0.code == ErrorCode::Conflict => {
+                        let local = local_stamp(&local_path).await;
+                        outcome.conflict(
+                            &name,
+                            "remote file appeared while uploading",
+                            local,
+                            None,
+                        );
+                    }
                     Err(e) => outcome.error(Some(&name), format!("upload failed: {e}")),
                 }
             }
@@ -779,7 +995,7 @@ async fn run(
             .ok_or_else(|| AppError::invalid("remote storage is not configured"))?;
         (cfg, adapter)
     };
-    let _ = cfg;
+    let remote_id = remote_identity(&cfg);
     let lib = app.library();
     if !lib.is_dir() {
         return Err(AppError::invalid("library folder is not available"));
@@ -789,13 +1005,24 @@ async fn run(
     if let Some(extra) = extra_ids {
         song_ids.extend(extra.into_iter().filter(|id| is_id(id)));
     }
+    let mut root_error = None;
     if mode != Mode::UploadOnly {
-        song_ids.extend(remote_song_ids(&adapter).await);
+        match remote_song_ids(&adapter).await {
+            Ok(ids) => song_ids.extend(ids),
+            Err(e) => {
+                root_error = Some(FileError {
+                    song_id: None,
+                    file: None,
+                    message: format!("could not list the remote folder: {e}"),
+                });
+            }
+        }
     }
 
     let mut manifest = {
         let lib = lib.clone();
-        tokio::task::spawn_blocking(move || Manifest::load(&lib))
+        let remote_id = remote_id.clone();
+        tokio::task::spawn_blocking(move || Manifest::load(&lib, &remote_id))
             .await
             .map_err(AppError::internal)?
     };
@@ -827,6 +1054,9 @@ async fn run(
         finished_at: now_ms(),
         ..Default::default()
     };
+    if let Some(e) = root_error {
+        report.errors.push(e);
+    }
     let mut manifest_changed = false;
     for outcome in outcomes_sorted {
         let id = outcome.result.song_id.clone();
@@ -857,7 +1087,7 @@ async fn run(
         uploaded: report.songs.iter().map(|s| s.uploaded.len() as u32).sum(),
         skipped: report.songs.iter().map(|s| s.skipped.len() as u32).sum(),
         conflicts: report.songs.iter().map(|s| s.conflicts.len() as u32).sum(),
-        errors: report.songs.iter().map(|s| s.errors.len() as u32).sum(),
+        errors: report.errors.len() as u32,
     };
     report.finished_at = now_ms();
     if manifest_changed {
@@ -910,6 +1140,7 @@ mod tests {
         let lib = std::env::temp_dir().join(format!("kara-sync-{}", crate::util::new_id()));
         fs::create_dir_all(&lib).unwrap();
         let manifest = Manifest {
+            remote: Some("https://dav.example/base".into()),
             files: BTreeMap::from([(
                 "song-0".to_owned(),
                 BTreeMap::from([(
@@ -919,7 +1150,7 @@ mod tests {
             )]),
         };
         manifest.save(&lib).unwrap();
-        let loaded = Manifest::load(&lib);
+        let loaded = Manifest::load(&lib, "https://dav.example/base");
         assert_eq!(loaded.files["song-0"]["chart.json"].local.bytes, 1);
         let base = &loaded.files["song-0"]["chart.json"];
         let cur = remote_stamp(&RemoteEntry {
@@ -940,7 +1171,105 @@ mod tests {
             etag: Some("e".into()),
         });
         assert!(!remote_same(&base.remote, &changed));
+
+        // A manifest from another remote is discarded instead of applied to the new one.
+        let other = Manifest::load(&lib, "https://other.example/dav");
+        assert_eq!(other.remote.as_deref(), Some("https://other.example/dav"));
+        assert!(other.files.is_empty());
+        let persisted: Manifest =
+            serde_json::from_slice(&fs::read(lib.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(persisted.remote.as_deref(), Some("https://other.example/dav"));
+        assert!(persisted.files.is_empty());
+
+        // Trailing slashes and host case do not create a different remote identity.
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: "https://DAV.Example/base/".into(),
+            token: Some("tok".into()),
+            username: Some("u".into()),
+            password: Some("p".into()),
+        };
+        assert_eq!(remote_identity(&cfg), "https://dav.example/base");
+
         fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[test]
+    fn replace_metadata_file_requires_the_expected_local_state() {
+        let lib = std::env::temp_dir().join(format!("kara-sync-{}", crate::util::new_id()));
+        let dir = lib.join("song-0");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("chart.json");
+        fs::write(&file, b"local-original").unwrap();
+        let original = local_stamp_from_meta(&fs::metadata(&file).unwrap()).unwrap();
+
+        // The remote side must never replace a file that is not what the sync inspected.
+        let changed =
+            replace_metadata_file(&file, &dir, "chart.json", "song-0", b"remote", None).unwrap();
+        assert!(matches!(changed, LocalMetadataWrite::Changed(Some(_))));
+        assert_eq!(fs::read(&file).unwrap(), b"local-original");
+
+        let mut stale = original.clone();
+        stale.bytes += 1;
+        let changed =
+            replace_metadata_file(&file, &dir, "chart.json", "song-0", b"remote", Some(stale))
+                .unwrap();
+        assert!(matches!(changed, LocalMetadataWrite::Changed(Some(_))));
+        assert_eq!(fs::read(&file).unwrap(), b"local-original");
+
+        // Matching state is replaced and returns the new stamp.
+        let before = local_stamp_from_meta(&fs::metadata(&file).unwrap()).unwrap();
+        let written =
+            replace_metadata_file(&file, &dir, "other.bin", "song-0", b"remote", Some(before))
+                .unwrap();
+        assert!(matches!(written, LocalMetadataWrite::Written(_)));
+        assert_eq!(fs::read(&file).unwrap(), b"remote");
+
+        // Invalid metadata is refused and leaves the existing file alone.
+        let before = local_stamp_from_meta(&fs::metadata(&file).unwrap()).unwrap();
+        let invalid =
+            replace_metadata_file(&file, &dir, "chart.json", "song-0", b"{}", Some(before))
+                .unwrap();
+        assert!(matches!(invalid, LocalMetadataWrite::Invalid));
+        assert_eq!(fs::read(&file).unwrap(), b"remote");
+
+        // Missing local file is created only when it was expected to be missing.
+        let missing = dir.join("f0.json");
+        let written =
+            replace_metadata_file(&missing, &dir, "other.bin", "song-0", b"x", None).unwrap();
+        assert!(matches!(written, LocalMetadataWrite::Written(_)));
+        assert_eq!(fs::read(&missing).unwrap(), b"x");
+
+        // A file that appeared where none was expected is not replaced.
+        let unexpected = dir.join("appeared.bin");
+        fs::write(&unexpected, b"local").unwrap();
+        let changed =
+            replace_metadata_file(&unexpected, &dir, "other.bin", "song-0", b"remote", None)
+                .unwrap();
+        assert!(matches!(changed, LocalMetadataWrite::Changed(Some(_))));
+        assert_eq!(fs::read(&unexpected).unwrap(), b"local");
+
+        let _ = fs::remove_dir_all(lib);
+    }
+
+    #[test]
+    fn upload_conditions_guard_remote_versions() {
+        let entry = |etag: Option<&str>| RemoteEntry {
+            name: "chart.json".into(),
+            path: "song-0/chart.json".into(),
+            is_dir: false,
+            bytes: Some(1),
+            modified_ms: None,
+            etag: etag.map(str::to_owned),
+        };
+        assert_eq!(put_condition(None), PutCondition::Create);
+        assert_eq!(
+            put_condition(Some(&entry(Some("\"abc\"")))),
+            PutCondition::IfMatch("abc".into())
+        );
+        // Weak entity tags cannot be used with If-Match (strong comparison).
+        assert_eq!(put_condition(Some(&entry(Some("W/\"abc\"")))), PutCondition::Any);
+        assert_eq!(put_condition(Some(&entry(None))), PutCondition::Any);
     }
 
     #[test]

@@ -90,6 +90,21 @@ pub fn client() -> Client {
 fn normalize_base(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
+/// Only a genuinely absent resource is "missing". Authorization, server and transport errors must
+/// stay visible to callers instead of looking like a file that does not exist.
+fn is_missing(status: StatusCode) -> bool {
+    status == StatusCode::NOT_FOUND || status == StatusCode::GONE
+}
+/// Precondition attached to an upload, so a concurrent remote edit is never overwritten silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutCondition {
+    /// No precondition; the caller has no usable version information.
+    Any,
+    /// Only create: fail with `412` when a file already exists (`If-None-Match: *`).
+    Create,
+    /// Only replace the version with this entity tag: fail with `412` when it changed.
+    IfMatch(String),
+}
 fn clean(s: Option<&str>) -> Option<String> {
     s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
@@ -177,8 +192,9 @@ pub trait StorageAdapter: Send + Sync {
     }
     async fn stat(&self, path: &str) -> ApiResult<Option<RemoteEntry>>;
     async fn list(&self, dir: &str) -> ApiResult<Vec<RemoteEntry>>;
-    async fn put_bytes(&self, path: &str, bytes: Vec<u8>) -> ApiResult<()>;
-    async fn put_file(&self, path: &str, file: &Path) -> ApiResult<()>;
+    async fn put_bytes(&self, path: &str, bytes: Vec<u8>, condition: PutCondition)
+    -> ApiResult<()>;
+    async fn put_file(&self, path: &str, file: &Path, condition: PutCondition) -> ApiResult<()>;
     async fn mkcol(&self, dir: &str) -> ApiResult<()>;
 }
 
@@ -245,7 +261,7 @@ impl StorageAdapter for HttpAdapter {
         );
         let resp = req.send().await.map_err(|e| unavailable("fetch", e))?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(None);
         }
         if !status.is_success() {
@@ -276,11 +292,15 @@ impl StorageAdapter for HttpAdapter {
             resp = req.send().await.map_err(|e| unavailable("stat", e))?;
             status = resp.status();
         }
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(None);
         }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(source_error("remote storage rejected the credentials"));
+        }
         if !status.is_success() {
-            return Ok(None);
+            tracing::warn!("remote storage stat {path}: HTTP {}", status.as_u16());
+            return Err(source_error("remote storage is unavailable"));
         }
         let headers = resp.headers().clone();
         Ok(Some(RemoteEntry {
@@ -305,10 +325,15 @@ impl StorageAdapter for HttpAdapter {
         // Plain HTTP storage has no folder listing; callers use known song IDs.
         Ok(vec![])
     }
-    async fn put_bytes(&self, _path: &str, _bytes: Vec<u8>) -> ApiResult<()> {
+    async fn put_bytes(
+        &self,
+        _path: &str,
+        _bytes: Vec<u8>,
+        _condition: PutCondition,
+    ) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
-    async fn put_file(&self, _path: &str, _file: &Path) -> ApiResult<()> {
+    async fn put_file(&self, _path: &str, _file: &Path, _condition: PutCondition) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
     async fn mkcol(&self, _dir: &str) -> ApiResult<()> {
@@ -394,6 +419,14 @@ impl StorageAdapter for WebdavAdapter {
                 Some("remote storage rejected the credentials".into()),
             );
         }
+        if status.is_server_error() {
+            return self.capabilities(
+                true,
+                false,
+                false,
+                Some(format!("remote storage returned HTTP {}", status.as_u16())),
+            );
+        }
         let dav =
             headers.get("dav").and_then(|v| v.to_str().ok()).is_some_and(|v| !v.trim().is_empty());
         let allow = headers
@@ -406,15 +439,13 @@ impl StorageAdapter for WebdavAdapter {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // `Allow` is only a hint. Collections commonly omit PUT/MKCOL even when the server is
+        // writable (sabre/dav, Apache mod_dav, Go x/net/webdav), so the actual capability is
+        // confirmed with a temporary write below.
         let mut webdav = dav
             || allow.iter().any(|m| {
                 matches!(m.as_str(), "PROPFIND" | "MKCOL" | "PUT" | "COPY" | "MOVE" | "LOCK")
             });
-        let mut writable = if allow.is_empty() {
-            webdav
-        } else {
-            webdav && allow.iter().any(|m| m == "PUT") && allow.iter().any(|m| m == "MKCOL")
-        };
         let mut error = None;
         if !webdav {
             // Some servers do not answer OPTIONS well, but still support PROPFIND.
@@ -430,15 +461,14 @@ impl StorageAdapter for WebdavAdapter {
                             Some("remote storage rejected the credentials".into()),
                         );
                     }
-                    if status == StatusCode::MULTI_STATUS || status.is_success() {
+                    if status.is_server_error() {
+                        error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
+                    } else if status == StatusCode::MULTI_STATUS || status.is_success() {
                         webdav = true;
-                        writable = true;
                     }
                 }
                 Ok(Err(e)) => {
-                    if !status.is_client_error() && !status.is_success() {
-                        error = Some(format!("remote storage is unreachable: {}", e.without_url()));
-                    }
+                    error = Some(format!("remote storage is unreachable: {}", e.without_url()));
                 }
                 Err(_) => {}
             }
@@ -446,14 +476,21 @@ impl StorageAdapter for WebdavAdapter {
         if !webdav && error.is_none() {
             error = Some("remote storage is not a writable WebDAV server".into());
         }
-        let reachable = !matches!(status, StatusCode::BAD_GATEWAY);
-        self.capabilities(reachable, webdav, writable, error)
+        let mut writable = false;
+        if webdav {
+            match self.temp_write_probe().await {
+                Ok(true) => writable = true,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("remote storage write probe: {e}"),
+            }
+        }
+        self.capabilities(true, webdav, writable, error)
     }
     async fn get(&self, path: &str) -> ApiResult<Option<Response>> {
         let req = self.auth(self.client.get(endpoint(&self.base, path)));
         let resp = req.send().await.map_err(|e| unavailable("fetch", e))?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(None);
         }
         if !status.is_success() {
@@ -468,10 +505,14 @@ impl StorageAdapter for WebdavAdapter {
         let req = self.propfind(url.clone(), "0");
         let resp = req.send().await.map_err(|e| unavailable("stat", e))?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(None);
         }
         if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED {
+            if path.is_empty() {
+                // Root PROPFIND failed and a root HEAD does not describe a collection.
+                return Err(source_error("remote storage does not support WebDAV listing"));
+            }
             return self.head_stat(path).await;
         }
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -497,7 +538,7 @@ impl StorageAdapter for WebdavAdapter {
         let req = self.propfind(url, "1");
         let resp = req.send().await.map_err(|e| unavailable("list", e))?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(vec![]);
         }
         if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED {
@@ -531,16 +572,23 @@ impl StorageAdapter for WebdavAdapter {
             })
             .collect())
     }
-    async fn put_bytes(&self, path: &str, bytes: Vec<u8>) -> ApiResult<()> {
-        let req = self.auth(self.client.put(endpoint(&self.base, path))).body(bytes);
+    async fn put_bytes(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        condition: PutCondition,
+    ) -> ApiResult<()> {
+        let req = self
+            .with_condition(self.auth(self.client.put(endpoint(&self.base, path))), &condition)
+            .body(bytes);
         self.check_put(req, path).await
     }
-    async fn put_file(&self, path: &str, file: &Path) -> ApiResult<()> {
+    async fn put_file(&self, path: &str, file: &Path, condition: PutCondition) -> ApiResult<()> {
         let f = tokio::fs::File::open(file).await.map_err(AppError::internal)?;
         let len = f.metadata().await.map_err(AppError::internal)?.len();
         let stream = file_stream(f);
         let req = self
-            .auth(self.client.put(endpoint(&self.base, path)))
+            .with_condition(self.auth(self.client.put(endpoint(&self.base, path))), &condition)
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(reqwest::Body::wrap_stream(stream));
         self.check_put(req, path).await
@@ -565,11 +613,43 @@ impl StorageAdapter for WebdavAdapter {
     }
 }
 impl WebdavAdapter {
+    fn with_condition(&self, req: RequestBuilder, condition: &PutCondition) -> RequestBuilder {
+        match condition {
+            PutCondition::Any => req,
+            PutCondition::Create => req.header(reqwest::header::IF_NONE_MATCH, "*"),
+            PutCondition::IfMatch(etag) => req.header(
+                reqwest::header::IF_MATCH,
+                format!("\"{}\"", etag.trim().trim_matches('"')),
+            ),
+        }
+    }
+    /// Confirm write access with a real write instead of trusting the `Allow` header of a
+    /// collection, which commonly omits PUT and MKCOL even on writable servers. The temporary file
+    /// is removed afterwards when the server allows DELETE.
+    async fn temp_write_probe(&self) -> Result<bool, String> {
+        let name = format!("kara-sync-probe-{}", crate::util::new_id());
+        let url = endpoint(&self.base, &name);
+        let req =
+            self.auth(self.client.put(url.clone())).header(reqwest::header::CONTENT_LENGTH, 0);
+        let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
+            .await
+            .map_err(|_| "timed out".to_owned())?
+            .map_err(|e| e.without_url().to_string())?;
+        if !resp.status().is_success() {
+            return Ok(false);
+        }
+        let method = Method::from_bytes(b"DELETE").expect("valid method");
+        let cleanup = self.auth(self.client.request(method, url));
+        let _ = tokio::time::timeout(Duration::from_secs(5), cleanup.send()).await;
+        Ok(true)
+    }
     async fn check_put(&self, req: RequestBuilder, path: &str) -> ApiResult<()> {
         let resp = req.send().await.map_err(|e| unavailable("put", e))?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
+        } else if status == StatusCode::PRECONDITION_FAILED {
+            Err(AppError::conflict("remote storage file changed on the server"))
         } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             Err(source_error("remote storage rejected the credentials"))
         } else {
@@ -581,11 +661,15 @@ impl WebdavAdapter {
         let req = self.auth(self.client.head(endpoint(&self.base, path)));
         let resp = req.send().await.map_err(|e| unavailable("stat", e))?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if is_missing(status) {
             return Ok(None);
         }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(source_error("remote storage rejected the credentials"));
+        }
         if !status.is_success() {
-            return Ok(None);
+            tracing::warn!("remote storage head {path}: HTTP {}", status.as_u16());
+            return Err(source_error("remote storage is unavailable"));
         }
         let headers = resp.headers().clone();
         Ok(Some(RemoteEntry {
@@ -1001,7 +1085,7 @@ mod tests {
         let caps = adapter.probe().await;
         assert!(caps.reachable && caps.readable && caps.webdav && caps.writable, "{caps:?}");
         adapter.mkcol("song-0").await.unwrap();
-        adapter.put_bytes("song-0/chart.json", b"{}".to_vec()).await.unwrap();
+        adapter.put_bytes("song-0/chart.json", b"{}".to_vec(), PutCondition::Create).await.unwrap();
         let bytes = adapter.get_bytes("song-0/chart.json", 100).await.unwrap().unwrap();
         assert_eq!(bytes, b"{}");
         let listed = adapter.list("song-0").await.unwrap();
@@ -1022,5 +1106,190 @@ mod tests {
         };
         let adapter = adapter_with_client(&cfg, client());
         assert!(!adapter.can_write());
+    }
+
+    async fn probe_against(
+        allow: Option<&str>,
+        dav: bool,
+        put_status: StatusCode,
+    ) -> StorageCapabilities {
+        use axum::http::{HeaderValue, header};
+        let allow = allow.map(str::to_owned);
+        let app = Router::new().fallback(move |method: axum::http::Method| {
+            let allow = allow.clone();
+            async move {
+                match method.as_str() {
+                    "OPTIONS" => {
+                        let mut resp = StatusCode::OK.into_response();
+                        if dav {
+                            resp.headers_mut().insert("dav", HeaderValue::from_static("1, 2"));
+                        }
+                        if let Some(allow) = allow {
+                            resp.headers_mut()
+                                .insert(header::ALLOW, HeaderValue::from_str(&allow).unwrap());
+                        }
+                        resp
+                    }
+                    "PUT" => put_status.into_response(),
+                    "DELETE" => StatusCode::NO_CONTENT.into_response(),
+                    "PROPFIND" => StatusCode::MULTI_STATUS.into_response(),
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        adapter_with_client(&cfg, client()).probe().await
+    }
+
+    #[tokio::test]
+    async fn webdav_probe_confirms_writes_instead_of_trusting_collection_allow() {
+        // Collections commonly omit methods that do not apply to an existing collection even
+        // though the server is writable.
+        let cases = [
+            (
+                "sabre/dav (Nextcloud, ownCloud)",
+                "OPTIONS, GET, HEAD, DELETE, PROPFIND, PUT, COPY, MOVE, LOCK, UNLOCK",
+            ),
+            (
+                "Apache mod_dav",
+                "OPTIONS, GET, HEAD, POST, DELETE, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK",
+            ),
+            (
+                "Go x/net/webdav",
+                "OPTIONS, GET, HEAD, POST, DELETE, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK",
+            ),
+        ];
+        for (name, allow) in cases {
+            let caps = probe_against(Some(allow), true, StatusCode::CREATED).await;
+            assert!(
+                caps.reachable && caps.readable && caps.webdav && caps.writable,
+                "{name}: {caps:?}"
+            );
+            assert!(caps.error.is_none(), "{name}: {caps:?}");
+        }
+        // OPTIONS without DAV or Allow headers still gets confirmed through PROPFIND and a write.
+        let caps = probe_against(None, false, StatusCode::CREATED).await;
+        assert!(caps.webdav && caps.writable, "{caps:?}");
+    }
+
+    #[tokio::test]
+    async fn webdav_probe_reports_read_only_when_put_is_rejected() {
+        // An Allow header advertising PUT/MKCOL is only a hint; a rejected write wins.
+        let allow = "OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT";
+        let caps = probe_against(Some(allow), true, StatusCode::FORBIDDEN).await;
+        assert!(caps.reachable && caps.readable && caps.webdav, "{caps:?}");
+        assert!(!caps.writable, "{caps:?}");
+        assert!(caps.error.is_none(), "{caps:?}");
+    }
+
+    #[tokio::test]
+    async fn http_stat_and_get_only_map_404_and_410_to_missing() {
+        use axum::http::{HeaderValue, header};
+        let app =
+            Router::new().fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                let status = match uri.path().trim_matches('/') {
+                    "missing/file" => StatusCode::NOT_FOUND,
+                    "gone/file" => StatusCode::GONE,
+                    "denied/file" => StatusCode::UNAUTHORIZED,
+                    "broken/file" => StatusCode::INTERNAL_SERVER_ERROR,
+                    "ok/file" => StatusCode::OK,
+                    _ => StatusCode::NOT_FOUND,
+                };
+                let mut resp = status.into_response();
+                if status == StatusCode::OK {
+                    resp.headers_mut()
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+                    if method == axum::http::Method::GET {
+                        return (StatusCode::OK, "data").into_response();
+                    }
+                }
+                resp
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Http,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let adapter = adapter_with_client(&cfg, client());
+        assert!(adapter.stat("missing/file").await.unwrap().is_none());
+        assert!(adapter.stat("gone/file").await.unwrap().is_none());
+        assert!(adapter.stat("denied/file").await.is_err());
+        assert!(adapter.stat("broken/file").await.is_err());
+        let entry = adapter.stat("ok/file").await.unwrap().unwrap();
+        assert_eq!(entry.bytes, Some(4));
+        assert!(adapter.get_bytes("missing/file", 100).await.unwrap().is_none());
+        assert!(adapter.get_bytes("gone/file", 100).await.unwrap().is_none());
+        assert!(adapter.get_bytes("denied/file", 100).await.is_err());
+        assert!(adapter.get_bytes("broken/file", 100).await.is_err());
+        assert_eq!(adapter.get_bytes("ok/file", 100).await.unwrap().unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn webdav_head_fallback_only_maps_404_and_410_to_missing() {
+        use axum::http::{HeaderValue, header};
+        let app =
+            Router::new().fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                if method == "PROPFIND" {
+                    return (StatusCode::METHOD_NOT_ALLOWED, "").into_response();
+                }
+                let status = match uri.path().trim_matches('/') {
+                    "missing/file" => StatusCode::NOT_FOUND,
+                    "gone/file" => StatusCode::GONE,
+                    "denied/file" => StatusCode::UNAUTHORIZED,
+                    "broken/file" => StatusCode::INTERNAL_SERVER_ERROR,
+                    "ok/file" => StatusCode::OK,
+                    _ => StatusCode::NOT_FOUND,
+                };
+                let mut resp = status.into_response();
+                if status == StatusCode::OK {
+                    resp.headers_mut()
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+                    if method == axum::http::Method::GET {
+                        return (StatusCode::OK, "data").into_response();
+                    }
+                }
+                resp
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let adapter = adapter_with_client(&cfg, client());
+        assert!(adapter.stat("missing/file").await.unwrap().is_none());
+        assert!(adapter.stat("gone/file").await.unwrap().is_none());
+        assert!(adapter.stat("denied/file").await.is_err());
+        assert!(adapter.stat("broken/file").await.is_err());
+        assert_eq!(adapter.stat("ok/file").await.unwrap().unwrap().bytes, Some(4));
+        assert!(adapter.get_bytes("missing/file", 100).await.unwrap().is_none());
+        assert!(adapter.get_bytes("gone/file", 100).await.unwrap().is_none());
+        assert!(adapter.get_bytes("denied/file", 100).await.is_err());
+        assert!(adapter.get_bytes("broken/file", 100).await.is_err());
+        assert_eq!(adapter.get_bytes("ok/file", 100).await.unwrap().unwrap(), b"data");
     }
 }
