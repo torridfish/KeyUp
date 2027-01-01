@@ -127,6 +127,7 @@ struct Inner {
     /// Serializes index writes so an older snapshot cannot overwrite a newer one.
     saving: tokio::sync::Mutex<()>,
 }
+#[derive(Clone)]
 pub struct MediaCache {
     inner: Arc<Inner>,
 }
@@ -180,6 +181,11 @@ impl MediaCache {
     }
     pub fn enabled(&self) -> bool {
         self.inner.enabled()
+    }
+    /// Whether `name` of this song can be fetched from the configured remote store. Used to decide
+    /// whether a missing file is only remote or gone for good.
+    pub fn can_supply(&self, id: &str, name: &str) -> bool {
+        self.config().is_some_and(|cfg| source_for(&cfg, id, name).is_some())
     }
     /// Record that a song was used, so it is not the first one evicted.
     pub fn touch(&self, id: &str) {

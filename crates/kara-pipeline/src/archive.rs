@@ -1278,6 +1278,9 @@ pub struct Redone {
     pub keep_chart: bool,
     /// The lyrics were searched again.
     pub new_lyrics: bool,
+    /// An old video or cover that is not on this disk may still be fetched from remote storage. If
+    /// it cannot, the reference is dropped instead of pointing at a file that exists nowhere.
+    pub remote_media: bool,
 }
 
 struct Staging {

@@ -60,6 +60,8 @@ struct Ready {
     stamp: Option<std::time::SystemTime>,
     etag: String,
     used: Instant,
+    /// Keep the exported song's media from being evicted while the archive can be downloaded.
+    _holds: Vec<crate::media_cache::MediaCacheHold>,
 }
 type Modified = [Option<std::time::SystemTime>; 2];
 #[derive(Default)]
@@ -502,19 +504,20 @@ pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
         return Ok(x);
     }
     let at = stamp();
-    let d = app
-        .services
-        .archives
-        .export(
-            ExportOptions {
-                song_ids: vec![song.into()],
-                playlist_id: None,
-                video: true,
-                original: true,
-            },
-            None,
-        )
-        .await?;
+    let (d, holds) = crate::api::archives::export_held(
+        &app.db,
+        &app.media_cache,
+        &app.library(),
+        &*app.services.archives,
+        ExportOptions {
+            song_ids: vec![song.into()],
+            playlist_id: None,
+            video: true,
+            original: true,
+        },
+        None,
+    )
+    .await?;
     if let Some((_, e)) = d.skipped.first() {
         return Err(AppError(e.clone()));
     }
@@ -523,7 +526,13 @@ pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
     g.retain(|_, r| r.used.elapsed() < Duration::from_secs(6 * 3600));
     g.insert(
         song.into(),
-        Ready { file: d.clone(), stamp: at, etag: etag.clone(), used: Instant::now() },
+        Ready {
+            file: d.clone(),
+            stamp: at,
+            etag: etag.clone(),
+            used: Instant::now(),
+            _holds: holds,
+        },
     );
     Ok((d, etag))
 }

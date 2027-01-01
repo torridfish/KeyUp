@@ -130,12 +130,9 @@ impl App {
         voices: crate::rooms::Voices,
         services: Services,
         remote: Arc<crate::compute::remote::Remote>,
+        media_cache: crate::media_cache::MediaCache,
     ) -> Self {
         let setup_code = (!settings.setup_done).then(new_setup_code);
-        let media_cache = crate::media_cache::MediaCache::new(crate::config::media_cache_config(
-            &settings.remote_storage,
-            cfg.media_cache.clone(),
-        ));
         let queued: Queued = db
             .read_sync(|c| crate::db::meta_get(c, WAITING))
             .unwrap_or_default()

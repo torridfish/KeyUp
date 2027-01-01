@@ -155,6 +155,8 @@ pub(super) struct Work {
     pub(super) cancel: CancellationToken,
     /** When data from the other side was last received. */
     heard: Instant,
+    /// Media files this job needs, kept from being evicted until the job is gone.
+    pub(super) holds: Arc<Mutex<Vec<crate::media_cache::MediaCacheHold>>>,
 }
 
 impl Work {
@@ -172,6 +174,8 @@ pub struct Remote {
     models: Arc<dyn ModelService>,
     pub(super) db: Db,
     pub(super) dir: PathBuf,
+    /// Shared with [`App`](crate::state::App): remote media is fetched through the same cache.
+    pub(super) media_cache: crate::media_cache::MediaCache,
     settings: RwLock<AppSettings>,
     work: Mutex<HashMap<Id, Work>>,
     pub(super) events: broadcast::Sender<ImportEvent>,
@@ -211,6 +215,7 @@ impl Remote {
         db: Db,
         data: &std::path::Path,
         settings: &AppSettings,
+        media_cache: crate::media_cache::MediaCache,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -220,6 +225,7 @@ impl Remote {
             models: services.models.clone(),
             db,
             dir: data.join("compute"),
+            media_cache,
             settings: RwLock::new(settings.clone()),
             work: Mutex::default(),
             events: broadcast::channel(1024).0,
@@ -309,6 +315,7 @@ impl Remote {
                     poke: Default::default(),
                     cancel: self.stop.child_token(),
                     heard: Instant::now(),
+                    holds: Default::default(),
                 },
             );
             if run {
@@ -915,11 +922,16 @@ impl Remote {
                 .read(move |c| library::get(c, &i))
                 .await?
                 .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+            let remote = [old.video.as_ref(), old.cover.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|a| self.media_cache.can_supply(&old.id, &a.path));
             let how = Redone {
                 keep_chart: stages.iter().all(|s| matches!(s, Stage::Separate | Stage::Package))
                     && old.mode == ImportMode::Full
                     && old.readiness.melody,
                 new_lyrics: stages.contains(&Stage::Lyrics),
+                remote_media: remote,
                 song,
             };
             return self.archives.import_redone(file.into(), how).await;
@@ -1138,6 +1150,7 @@ impl Remote {
                 poke: Default::default(),
                 cancel: self.stop.child_token(),
                 heard: Instant::now(),
+                holds: Default::default(),
             },
         );
         let _ = self.events.send(ImportEvent::Job(Box::new(job.clone())));
@@ -1245,6 +1258,29 @@ impl Remote {
             return Err(ApiError::new(ErrorCode::Conflict, "this song is being processed"));
         }
         Ok(())
+    }
+    /// Fetches the original recording from remote storage and keeps it until the returned hold is
+    /// dropped. Returns `None` when the song has no original or it is not available anywhere.
+    async fn hold_original(
+        &self,
+        song: &str,
+    ) -> SvcResult<Option<crate::media_cache::MediaCacheHold>> {
+        let i = song.to_string();
+        let s = self
+            .read(move |c| library::get(c, &i))
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+        let Some(original) = s.stems.get(StemKind::Original.key()) else { return Ok(None) };
+        let hold = self.media_cache.hold(song);
+        let lib = self.library();
+        if let Err(e) = self.media_cache.ensure(&lib, song, &original.path).await {
+            if e.0.code == ErrorCode::NotFound {
+                return Ok(None);
+            }
+            return Err(e.0);
+        }
+        let path = library::dir(&lib, song).map_err(plain)?.join(&original.path);
+        Ok(path.is_file().then_some(hold))
     }
     /// Starts over with a new cancellation token.
     pub(super) fn restart(&self, id: &str) {
@@ -1783,6 +1819,11 @@ impl ImportService for Remote {
         by: Option<Id>,
     ) -> SvcResult<ImportJob> {
         self.not_away(song)?;
+        // A compute host starts from the recording. It may have been evicted from remote storage,
+        // so fetch and hold it before `redo_away` checks whether it is here; otherwise the song
+        // silently falls back to processing on this machine.
+        let hold =
+            if stages.iter().any(needs_models) { self.hold_original(song).await? } else { None };
         let Some(req) = self.redo_away(song, &stages).await? else {
             return self.redo_here(song, stages, by).await;
         };
@@ -1790,7 +1831,13 @@ impl ImportService for Remote {
         if self.inner.jobs().await.iter().any(busy) {
             return Err(ApiError::new(ErrorCode::Conflict, "this song is being processed"));
         }
-        self.begin(req, by, None, false, vec![], Some((song.into(), stages))).await
+        let job = self.begin(req, by, None, false, vec![], Some((song.into(), stages))).await?;
+        if let Some(h) = hold
+            && let Some(w) = self.lock().get(&job.id)
+        {
+            w.holds.lock().unwrap_or_else(|e| e.into_inner()).push(h)
+        }
+        Ok(job)
     }
     async fn lyric_candidates(&self, song: &str) -> SvcResult<Vec<LyricCandidate>> {
         self.inner.lyric_candidates(song).await

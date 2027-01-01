@@ -200,7 +200,17 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         },
         (None, None) => adapters::connect(&cfg, &settings).await,
     };
-    let remote = compute::remote::Remote::new(&services, db.clone(), &cfg.data_dir, &settings);
+    let media_cache = crate::media_cache::MediaCache::new(crate::config::media_cache_config(
+        &settings.remote_storage,
+        cfg.media_cache.clone(),
+    ));
+    let remote = compute::remote::Remote::new(
+        &services,
+        db.clone(),
+        &cfg.data_dir,
+        &settings,
+        media_cache.clone(),
+    );
     services.imports = remote.clone();
     remote.start().await;
     let rooms = rooms::Rooms::restore(&db, &settings)?;
@@ -209,7 +219,8 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         voices.set(&id, Some(fx));
     }
     voices.set_limits(db.write_sync(profiles::queue_limits)?);
-    let app: AppState = Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote));
+    let app: AppState =
+        Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote, media_cache));
     // Clean leftover partial downloads before resumed jobs (which may download metadata) start.
     app.media_cache.cleanup_parts(&app.library()).await;
     let a = Arc::downgrade(&app);
@@ -288,7 +299,13 @@ async fn ensure_work_media(
     .await
     .map_err(crate::error::AppError::internal)??;
     if let Some(song) = song {
-        for name in work_assets(&song, stages) {
+        let (required, optional) = work_assets(&song, stages);
+        // Stems that the pending stages will make again are only fetched when they happen to be
+        // available; a missing one must not fail the job.
+        for name in optional {
+            cache.ensure_optional(lib, song_id, &name).await?;
+        }
+        for name in required {
             cache.ensure(lib, song_id, &name).await.map_err(|e| {
                 let mut err = e.0;
                 err.message = format!("cannot load {name} needed by this job: {}", err.message);
@@ -299,17 +316,41 @@ async fn ensure_work_media(
     Ok(holds)
 }
 
-/// Media files that the given stages need from a song package.
-fn work_assets(song: &kara_core::Song, stages: &[kara_core::Stage]) -> Vec<String> {
-    let mut names = vec![];
-    for k in work_asset_kinds(stages) {
-        if let Some(a) = song.stems.get(k.key())
-            && !names.contains(&a.path)
-        {
-            names.push(a.path.clone());
+/// Media files that the given stages need from a song package: the ones that must be local, and
+/// the ones that may be fetched when present but are not required.
+fn work_assets(song: &kara_core::Song, stages: &[kara_core::Stage]) -> (Vec<String>, Vec<String>) {
+    let (required, optional) = work_asset_requirements(stages);
+    let names = |kinds: &[kara_core::StemKind]| {
+        let mut names: Vec<String> = vec![];
+        for k in kinds {
+            if let Some(a) = song.stems.get(k.key())
+                && !names.contains(&a.path)
+            {
+                names.push(a.path.clone());
+            }
         }
+        names
+    };
+    let required = names(&required);
+    let optional: Vec<String> =
+        names(&optional).into_iter().filter(|n| !required.contains(n)).collect();
+    (required, optional)
+}
+
+/// Stem kinds that must be local for the pending `stages`, and those that are not inputs of this
+/// job's work: when `Separate` runs again, every stem it produces will be made from the original,
+/// so requiring an old one would fail a job that does not need it.
+fn work_asset_requirements(
+    stages: &[kara_core::Stage],
+) -> (Vec<kara_core::StemKind>, Vec<kara_core::StemKind>) {
+    let all = work_asset_kinds(stages);
+    if stages.contains(&kara_core::Stage::Separate) {
+        let required = vec![kara_core::StemKind::Original];
+        let optional = all.into_iter().filter(|k| *k != kara_core::StemKind::Original).collect();
+        (required, optional)
+    } else {
+        (all, vec![])
     }
-    names
 }
 
 fn work_asset_kinds(stages: &[kara_core::Stage]) -> Vec<kara_core::StemKind> {
@@ -467,6 +508,20 @@ mod tests {
         assert!(work_asset_kinds(&[Stage::Fetch, Stage::Lyrics]).is_empty());
     }
 
+    #[test]
+    fn reprocessing_with_separation_requires_only_the_original() {
+        let (required, optional) = work_asset_requirements(&[Stage::Separate, Stage::Align]);
+        assert_eq!(required, [StemKind::Original]);
+        assert_eq!(
+            optional,
+            [StemKind::Lead, StemKind::Vocals, StemKind::Backing, StemKind::Male, StemKind::Female]
+        );
+        // Without a new separation every input stays required, as before.
+        let (required, optional) = work_asset_requirements(&[Stage::Align]);
+        assert!(optional.is_empty());
+        assert!(required.contains(&StemKind::Lead) && required.contains(&StemKind::Original));
+    }
+
     #[tokio::test]
     async fn reprocessing_fetches_the_media_of_its_stages() {
         use axum::{
@@ -519,6 +574,14 @@ mod tests {
         };
         let cache = crate::media_cache::MediaCache::new(Some(cfg));
         let holds = ensure_work_media(&cache, &dir, "song-0", &[Stage::Separate]).await.unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(std::fs::read(song_dir.join("original.flac")).unwrap(), b"remote-original");
+        // When separation runs, the other stems are outputs: their absence from remote storage
+        // must not fail a job that needs only the original.
+        std::fs::remove_file(song_dir.join("original.flac")).unwrap();
+        let holds = ensure_work_media(&cache, &dir, "song-0", &[Stage::Separate, Stage::Align])
+            .await
+            .unwrap();
         assert_eq!(holds.len(), 1);
         assert_eq!(std::fs::read(song_dir.join("original.flac")).unwrap(), b"remote-original");
         let _ = std::fs::remove_dir_all(dir);

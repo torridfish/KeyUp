@@ -46,6 +46,48 @@ pub struct Skipped {
     song_id: Id,
     error: ApiError,
 }
+/// Fetches and holds every file the archive of `o` will contain, then prepares the archive.
+///
+/// `collect()` in the pipeline leaves out any file it cannot find on disk, so exporting a song whose
+/// media has been evicted would silently produce an incomplete `.kara`. Every caller that builds an
+/// archive goes through here: each selected file is fetched (or the export fails), and the songs
+/// stay held until the returned guards are dropped so eviction cannot remove a file while the
+/// archive is still being streamed.
+pub(crate) async fn export_held(
+    db: &crate::db::Db,
+    cache: &crate::media_cache::MediaCache,
+    lib: &std::path::Path,
+    archives: &dyn crate::services::Archives,
+    o: ExportOptions,
+    name: Option<String>,
+) -> ApiResult<(Download, Vec<crate::media_cache::MediaCacheHold>)> {
+    let ids = o.song_ids.clone();
+    let songs: Vec<Song> = db
+        .read(move |c| ids.iter().map(|i| library::need(c, i)).collect::<ApiResult<Vec<_>>>())
+        .await?;
+    let mut holds = Vec::with_capacity(songs.len());
+    for song in &songs {
+        let id = &song.id;
+        holds.push(cache.hold(id));
+        cache.ensure_optional(lib, id, "chart.json").await?;
+        cache.ensure_optional(lib, id, "f0.json").await?;
+        for asset in kara_pipeline::archive::export_asset_names(song, &o) {
+            let path = cache.ensure(lib, id, &asset).await.map_err(|e| {
+                let mut err = e.0;
+                err.message = format!("cannot load {asset} for the archive: {}", err.message);
+                AppError(err)
+            })?;
+            if !path.is_file() {
+                return Err(AppError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot export: {asset} is missing and cannot be fetched"),
+                ));
+            }
+        }
+    }
+    Ok((archives.export(o, name).await?, holds))
+}
+
 pub async fn export(
     State(app): State<AppState>,
     auth: Auth,
@@ -74,27 +116,11 @@ pub async fn export(
     if o.song_ids.is_empty() {
         return Err(AppError::invalid("choose at least one song"));
     }
-    let ids = o.song_ids.clone();
-    // Only ids in the library index are accepted.
-    let songs: Vec<Song> = app
-        .db
-        .read(move |c| ids.iter().map(|i| library::need(c, i)).collect::<ApiResult<Vec<_>>>())
-        .await?;
-    let mut holds = Vec::new();
-    for song in &songs {
-        let id = &song.id;
-        // Hold the song while its selected assets are fetched and while the archive can be
-        // downloaded, so eviction cannot remove a file underneath the export.
-        holds.push(app.media_cache.hold(id));
-        app.media_cache.ensure_optional(&app.library(), id, "chart.json").await?;
-        app.media_cache.ensure_optional(&app.library(), id, "f0.json").await?;
-        for name in kara_pipeline::archive::export_asset_names(song, &o) {
-            app.media_cache.ensure(&app.library(), id, &name).await?;
-        }
-    }
     // Preparing reads every file to compute checksums, so only one at a time.
     let _one = app.exporting.acquire().await.map_err(AppError::internal)?;
-    let file = app.services.archives.export(o, name).await?;
+    let (file, holds) =
+        export_held(&app.db, &app.media_cache, &app.library(), &*app.services.archives, o, name)
+            .await?;
     let id = hex(&random_bytes::<16>());
     let out = Exported {
         download_url: format!("/api/v1/exports/{id}"),

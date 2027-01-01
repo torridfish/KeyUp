@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -263,6 +263,76 @@ async fn room_outlines_have_a_deadline_and_remember_failures() {
     assert_eq!(hits.load(SeqCst), n, "the failed chart was not called again");
     let _ = release.send(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
+    s.stop().await;
+}
+
+/// A shared archive must not be built from a partly evicted song: missing media is fetched first,
+/// and the request fails (without caching an incomplete copy) when remote storage cannot supply it.
+#[tokio::test]
+async fn shared_archive_fetches_evicted_media_and_fails_when_unavailable() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    std::fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+
+    let available = Arc::new(AtomicBool::new(false));
+    let a = available.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let (a, h) = (a.clone(), h.clone());
+            async move {
+                if name == "instrumental.flac" {
+                    h.fetch_add(1, SeqCst);
+                    if a.load(SeqCst) {
+                        return (StatusCode::OK, b"remote-instrumental".to_vec()).into_response();
+                    }
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+
+    let (st, v) = s
+        .call(Method::PATCH, "/compute/share", Some(&o), json!({"enabled": true, "library": true}))
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let code = s.post("/compute/share/code", Some(&o), Value::Null).await.1["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, v) = s.post("/compute/pair", None, json!({"code": code, "name": "peer"})).await;
+    assert_eq!(st, 201, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+
+    let r = s
+        .req(Method::GET, "/compute/songs/song-0/archive")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "an archive missing media must not be served complete");
+    assert!(hits.load(SeqCst) >= 1, "the evicted media was never requested");
+
+    available.store(true, SeqCst);
+    let r = s
+        .req(Method::GET, "/compute/songs/song-0/archive")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let bytes = r.bytes().await.unwrap();
+    assert!(
+        bytes.windows(b"remote-instrumental".len()).any(|w| w == b"remote-instrumental"),
+        "the fetched media is in the shared archive"
+    );
     s.stop().await;
 }
 

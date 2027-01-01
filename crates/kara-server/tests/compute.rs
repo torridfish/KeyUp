@@ -1,5 +1,8 @@
 //! Compute host: two servers communicating through a connection that can be cut.
 mod common;
+use axum::{
+    Router, extract::Path as AxumPath, http::StatusCode, response::IntoResponse, routing::get,
+};
 use common::*;
 use kara_core::{Asset, ImportMode, PACKAGE_VERSION, Platform, Readiness, Role, Song, SourceRef};
 use kara_server::library;
@@ -571,6 +574,59 @@ async fn jobs_run_on_the_other_computer_and_survive_a_dropped_connection() {
     assert_eq!(
         poll("revoked", &p.away, &job(&j), &p.a, |v| v["state"] == "failed").await["error"]["code"],
         "unauthorized"
+    );
+    p.home.stop().await;
+    p.away.stop().await;
+}
+
+/// A compute host reprocesses a song whose original was evicted from local disk: the original is
+/// fetched from remote storage and held, instead of the job quietly falling back to this machine.
+#[tokio::test]
+async fn reprocessing_fetches_an_evicted_original() {
+    let p = paired().await;
+    simple(&p.away, "song-mine", "Again").await;
+    let original = std::fs::read(p.away.dir.join("library/song-mine/original.flac")).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let (h, original) = (h.clone(), original.clone());
+            async move {
+                if name == "original.flac" {
+                    h.fetch_add(1, SeqCst);
+                    return (StatusCode::OK, original).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (st, v) = p
+        .away
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&p.a),
+            json!({"remote_storage": {"enabled": true, "url": format!("http://{addr}"), "cache_songs": 4}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    std::fs::remove_file(p.away.dir.join("library/song-mine/original.flac")).unwrap();
+
+    let (st, j) = p.away.post("/songs/song-mine/reprocess", Some(&p.a), all_stages()).await;
+    assert_eq!(st, 202, "{j}");
+    poll("redone", &p.away, &job(&j), &p.a, |v| v["state"] == "done").await;
+    assert!(hits.load(SeqCst) >= 1, "the evicted original was never fetched");
+    // It really ran on the compute host, not on this machine.
+    let there = p.home.get("/imports", Some(&p.h)).await.1;
+    assert!(
+        there.as_array().unwrap().iter().any(|j| j["title"] == "Again"),
+        "the job was not processed on the compute host: {there}"
     );
     p.home.stop().await;
     p.away.stop().await;

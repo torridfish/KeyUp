@@ -237,7 +237,7 @@ For every option, run `karaoke-server --help`.
 }
 ```
 
-On-demand metadata currently covers `chart.json` and `f0.json` for playback, song/export and room outlines. Library sharing and reprocessing still expect local metadata files.
+On-demand metadata covers `chart.json` and `f0.json` for playback, song/export, sharing and reprocessing, and room outlines. Sharing, uploading and reprocessing also fetch missing media files from remote storage; when a file an archive needs cannot be fetched, the export fails instead of producing an incomplete archive.
 
 Remote storage can also be configured on the settings page (`Settings → Remote storage`). When it is enabled with a URL it takes precedence over the environment variables above; when it is off or has no URL, the environment configuration is used instead.
 

@@ -571,18 +571,21 @@ impl Remote {
                         Err(e) => return Err(e),
                     }
                 }
-                let d = self
-                    .archives
-                    .export(
-                        ExportOptions {
-                            song_ids: vec![id.clone()],
-                            playlist_id: None,
-                            video: true,
-                            original: true,
-                        },
-                        None,
-                    )
-                    .await?;
+                let (d, _holds) = crate::api::archives::export_held(
+                    &self.db,
+                    &self.media_cache,
+                    &self.library(),
+                    &*self.archives,
+                    ExportOptions {
+                        song_ids: vec![id.clone()],
+                        playlist_id: None,
+                        video: true,
+                        original: true,
+                    },
+                    None,
+                )
+                .await
+                .map_err(|e| e.0)?;
                 if let Some((_, e)) = d.skipped.first() {
                     return Err(e.clone());
                 }
