@@ -29,6 +29,8 @@ const MAX_READY: usize = 50;
 pub struct Ready {
     file: Download,
     used: Instant,
+    /// Keep the exported songs' downloaded media from being evicted while the archive is ready.
+    _holds: Vec<crate::media_cache::MediaCacheHold>,
 }
 
 #[derive(serde::Serialize)]
@@ -74,17 +76,21 @@ pub async fn export(
     }
     let ids = o.song_ids.clone();
     // Only ids in the library index are accepted.
-    app.db
-        .read(move |c| {
-            for i in &ids {
-                library::need(c, i)?;
-            }
-            Ok(())
-        })
+    let songs: Vec<Song> = app
+        .db
+        .read(move |c| ids.iter().map(|i| library::need(c, i)).collect::<ApiResult<Vec<_>>>())
         .await?;
-    for id in &o.song_ids {
+    let mut holds = Vec::new();
+    for song in &songs {
+        let id = &song.id;
+        // Hold the song while its selected assets are fetched and while the archive can be
+        // downloaded, so eviction cannot remove a file underneath the export.
+        holds.push(app.media_cache.hold(id));
         app.media_cache.ensure_optional(&app.library(), id, "chart.json").await?;
         app.media_cache.ensure_optional(&app.library(), id, "f0.json").await?;
+        for name in kara_pipeline::archive::export_asset_names(song, &o) {
+            app.media_cache.ensure(&app.library(), id, &name).await?;
+        }
     }
     // Preparing reads every file to compute checksums, so only one at a time.
     let _one = app.exporting.acquire().await.map_err(AppError::internal)?;
@@ -108,7 +114,7 @@ pub async fn export(
     {
         g.remove(&k);
     }
-    g.insert(id, Ready { file, used: Instant::now() });
+    g.insert(id, Ready { file, used: Instant::now(), _holds: holds });
     Ok((StatusCode::CREATED, Json(out)))
 }
 pub async fn download(

@@ -213,14 +213,19 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     // Clean leftover partial downloads before resumed jobs (which may download metadata) start.
     app.media_cache.cleanup_parts(&app.library()).await;
     let a = Arc::downgrade(&app);
-    app.services.imports.before_work(Arc::new(move |id| {
+    app.services.imports.before_work(Arc::new(move |id, stages| {
         let a = a.clone();
         Box::pin(async move {
-            let Some(a) = a.upgrade() else { return Ok(()) };
-            for f in ["chart.json", "f0.json"] {
-                a.media_cache.ensure_optional(&a.library(), &id, f).await.map_err(|e| e.0)?;
-            }
-            Ok(())
+            let Some(a) = a.upgrade() else {
+                return Ok(Box::new(()) as Box<dyn std::any::Any + Send>);
+            };
+            // Drafts (new lyrics being prepared) use the recordings of their song.
+            let song_id = id.strip_suffix("~fix").unwrap_or(&id).to_string();
+            let lib = a.library();
+            let holds = ensure_work_media(&a.media_cache, &lib, &song_id, &stages)
+                .await
+                .map_err(|e| e.0)?;
+            Ok(Box::new(holds) as Box<dyn std::any::Any + Send>)
         })
     }));
     let a = Arc::downgrade(&app);
@@ -261,6 +266,87 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         state::print_setup_code(&c);
     }
     Ok(ServerHandle { app })
+}
+
+/// Fetches the metadata and media files needed by `stages` for an existing song, and keeps the
+/// song held until the returned guards are dropped.
+async fn ensure_work_media(
+    cache: &crate::media_cache::MediaCache,
+    lib: &std::path::Path,
+    song_id: &str,
+    stages: &[kara_core::Stage],
+) -> crate::error::ApiResult<Vec<crate::media_cache::MediaCacheHold>> {
+    let holds = vec![cache.hold(song_id)];
+    for f in ["chart.json", "f0.json"] {
+        cache.ensure_optional(lib, song_id, f).await?;
+    }
+    let dir = library::dir(lib, song_id)?;
+    let read_dir = dir.clone();
+    let song = tokio::task::spawn_blocking(move || {
+        library::read_json::<kara_core::Song>(&read_dir.join("song.json"))
+    })
+    .await
+    .map_err(crate::error::AppError::internal)??;
+    if let Some(song) = song {
+        for name in work_assets(&song, stages) {
+            cache.ensure(lib, song_id, &name).await.map_err(|e| {
+                let mut err = e.0;
+                err.message = format!("cannot load {name} needed by this job: {}", err.message);
+                crate::error::AppError(err)
+            })?;
+        }
+    }
+    Ok(holds)
+}
+
+/// Media files that the given stages need from a song package.
+fn work_assets(song: &kara_core::Song, stages: &[kara_core::Stage]) -> Vec<String> {
+    let mut names = vec![];
+    for k in work_asset_kinds(stages) {
+        if let Some(a) = song.stems.get(k.key())
+            && !names.contains(&a.path)
+        {
+            names.push(a.path.clone());
+        }
+    }
+    names
+}
+
+fn work_asset_kinds(stages: &[kara_core::Stage]) -> Vec<kara_core::StemKind> {
+    use kara_core::{Stage, StemKind};
+    let mut kinds: Vec<StemKind> = vec![];
+    let mut add = |k: StemKind| {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    };
+    for stage in stages {
+        match stage {
+            Stage::Fetch | Stage::Lyrics => {}
+            Stage::Separate => add(StemKind::Original),
+            Stage::Transcribe | Stage::Verify => {
+                add(StemKind::Lead);
+                add(StemKind::Vocals);
+            }
+            Stage::Align | Stage::Melody => {
+                for k in [
+                    StemKind::Lead,
+                    StemKind::Vocals,
+                    StemKind::Backing,
+                    StemKind::Male,
+                    StemKind::Female,
+                    StemKind::Original,
+                ] {
+                    add(k);
+                }
+            }
+            Stage::Package => {
+                add(StemKind::Original);
+                add(StemKind::Instrumental);
+            }
+        }
+    }
+    kinds
 }
 
 /// Rebuild the index at startup, then clear expired sign-ins and uploaded files every hour.
@@ -338,5 +424,103 @@ async fn maintenance(app: AppState) {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kara_core::{Stage, StemKind};
+
+    #[test]
+    fn reprocessing_fetches_the_inputs_of_the_requested_stages() {
+        assert_eq!(work_asset_kinds(&[Stage::Separate]), [StemKind::Original]);
+        assert_eq!(work_asset_kinds(&[Stage::Transcribe]), [StemKind::Lead, StemKind::Vocals]);
+        assert_eq!(
+            work_asset_kinds(&[Stage::Package]),
+            [StemKind::Original, StemKind::Instrumental]
+        );
+        assert_eq!(
+            work_asset_kinds(&[Stage::Align]),
+            [
+                StemKind::Lead,
+                StemKind::Vocals,
+                StemKind::Backing,
+                StemKind::Male,
+                StemKind::Female,
+                StemKind::Original
+            ]
+        );
+        // With dependents, the inputs of every requested stage are fetched once.
+        assert_eq!(
+            work_asset_kinds(&[Stage::Lyrics, Stage::Verify, Stage::Align, Stage::Package]),
+            [
+                StemKind::Lead,
+                StemKind::Vocals,
+                StemKind::Backing,
+                StemKind::Male,
+                StemKind::Female,
+                StemKind::Original,
+                StemKind::Instrumental
+            ]
+        );
+        assert!(work_asset_kinds(&[Stage::Fetch, Stage::Lyrics]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reprocessing_fetches_the_media_of_its_stages() {
+        use axum::{
+            Router, extract::Path as AxumPath, http::StatusCode, response::IntoResponse,
+            routing::get,
+        };
+        let dir = std::env::temp_dir().join(format!("kara-work-{}", crate::util::new_id()));
+        let song_dir = dir.join("song-0");
+        std::fs::create_dir_all(&song_dir).unwrap();
+        let song = serde_json::json!({
+            "id": "song-0", "title": "T", "title_reading": null, "artist": "A", "artist_reading": null,
+            "album": null, "year": null, "lang": "ja", "duration_ms": 1000, "bpm": 90.0,
+            "musical_key": null, "tags": [],
+            "source": {"platform": "youtube", "url": null, "external_id": "song-0", "uploader": null},
+            "stems": {
+                "original": {"path": "original.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0},
+                "instrumental": {"path": "instrumental.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0},
+                "lead": {"path": "vocals.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0}
+            },
+            "video": null, "cover": null, "color": null, "preview_ms": 0, "sections": [],
+            "range": {"low": 55.0, "high": 74.0, "p10": 58.0, "p90": 70.0}, "difficulty": 3.0, "parts": 1,
+            "readiness": {"playable": true, "stems": true, "lyrics": true, "timing": true, "melody": true, "video": false},
+            "quality": {"lyrics": 1.0, "timing": 1.0, "melody": 1.0, "origin": "user", "needs_review": false, "conflicts": 0},
+            "added_at": 1000.0, "added_by": null, "play_count": 0, "last_played_at": null
+        });
+        std::fs::write(song_dir.join("song.json"), serde_json::to_vec(&song).unwrap()).unwrap();
+        let router = Router::new().route(
+            "/{id}/{name}",
+            get(|AxumPath((_id, name)): AxumPath<(String, String)>| async move {
+                if name == "original.flac" {
+                    (StatusCode::OK, b"remote-original".to_vec()).into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, "missing").into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let cfg = crate::config::MediaCacheConfig {
+            sources: std::collections::HashMap::from([(
+                "default".to_owned(),
+                crate::config::MediaSourceConfig { url: format!("http://{addr}"), token: None },
+            )]),
+            default_source: Some("default".to_owned()),
+            songs: Default::default(),
+            cache_songs: 4,
+        };
+        let cache = crate::media_cache::MediaCache::new(Some(cfg));
+        let holds = ensure_work_media(&cache, &dir, "song-0", &[Stage::Separate]).await.unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(std::fs::read(song_dir.join("original.flac")).unwrap(), b"remote-original");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

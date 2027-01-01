@@ -53,8 +53,14 @@ pub enum PipelineEvent {
 pub type UploadResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
 pub type OnAir = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-/// Called before the stages of a job touch a song that exists already.
-pub type BeforeWork = Arc<dyn Fn(String) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+/// Called before the stages of a job touch a song that exists already. It receives the song id and
+/// the stages that are about to run, and returns a value kept alive until those stages finish
+/// (e.g. holds on downloaded media).
+pub type BeforeWork = Arc<
+    dyn Fn(String, Vec<Stage>) -> BoxFuture<'static, Result<Box<dyn std::any::Any + Send>>>
+        + Send
+        + Sync,
+>;
 
 pub struct PipelineConfig {
     /// Holds `jobs/` and `stage_times.json`.

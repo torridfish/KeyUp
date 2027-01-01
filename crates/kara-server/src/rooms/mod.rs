@@ -12,6 +12,7 @@ use crate::{
     state::{App, Wish},
     util::{clean_text, new_id, now_ms, random_below},
 };
+use futures_util::StreamExt;
 use kara_core::*;
 use rusqlite::params;
 pub use state::Voices;
@@ -26,6 +27,12 @@ use tokio::sync::Notify;
 const MAX_ROOMS: usize = 200;
 const EMPTY_ROOM_MS: f64 = 600_000.0;
 const CODE_DIGITS: usize = 6;
+/// How long an action waits for a missing remote chart before going on with what is local.
+const OUTLINE_FETCH_WAIT: Duration = Duration::from_millis(800);
+/// How many charts are fetched at once.
+const OUTLINE_FETCH_CONCURRENCY: usize = 4;
+/// A chart that failed to load is not tried again by every room action immediately.
+const OUTLINE_FETCH_FORGET_MS: f64 = 30_000.0;
 
 pub struct RoomCell {
     pub id: Id,
@@ -378,8 +385,43 @@ impl App {
         }
     }
     pub async fn outlines(&self, songs: Vec<Song>) -> HashMap<Id, Outline> {
-        for s in &songs {
-            let _ = self.media_cache.ensure_optional(&self.library(), &s.id, "chart.json").await;
+        if !songs.is_empty() && self.media_cache.enabled() {
+            let now = now_ms();
+            let waiting: Vec<Song> = {
+                let mut failed = self.outline_failures.lock().unwrap_or_else(|e| e.into_inner());
+                failed.retain(|_, at| now - *at < OUTLINE_FETCH_FORGET_MS);
+                songs.iter().filter(|s| !failed.contains_key(&s.id)).cloned().collect()
+            };
+            if !waiting.is_empty() {
+                let lib = self.library();
+                let cache = &self.media_cache;
+                let results: Vec<(Id, bool)> =
+                    futures_util::stream::iter(waiting.into_iter().map(|s| {
+                        let lib = lib.clone();
+                        let id = s.id;
+                        async move {
+                            let r = tokio::time::timeout(
+                                OUTLINE_FETCH_WAIT,
+                                cache.ensure_optional(&lib, &id, "chart.json"),
+                            )
+                            .await;
+                            let ok = matches!(r, Ok(Ok(())));
+                            (id, ok)
+                        }
+                    }))
+                    .buffer_unordered(OUTLINE_FETCH_CONCURRENCY)
+                    .collect()
+                    .await;
+                let mut failed = self.outline_failures.lock().unwrap_or_else(|e| e.into_inner());
+                let at = now_ms();
+                for (id, ok) in results {
+                    if ok {
+                        failed.remove(&id);
+                    } else {
+                        failed.insert(id, at);
+                    }
+                }
+            }
         }
         let lib = self.library();
         tokio::task::spawn_blocking(move || {

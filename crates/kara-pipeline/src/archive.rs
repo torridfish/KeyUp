@@ -293,6 +293,36 @@ fn changed(p: &Path) -> io::Error {
     ))
 }
 
+/// Names of the media files that an export of `song` selects, from `song.json` alone. The server
+/// uses this to fetch evicted media before calling [`export`].
+pub fn export_asset_names(song: &Song, opts: &ExportOptions) -> Vec<String> {
+    let instrumental = song
+        .stems
+        .get(StemKind::Instrumental.key())
+        .is_some_and(|a| allowed(&a.path) == Some(FileKind::Audio));
+    let mut names: Vec<String> = song
+        .stems
+        .iter()
+        .filter(|(k, a)| stem_kind(k).is_some() && allowed(&a.path) == Some(FileKind::Audio))
+        .filter(|(k, _)| *k != StemKind::Original.key() || opts.original || !instrumental)
+        .map(|(_, a)| a.path.clone())
+        .collect();
+    if opts.video
+        && let Some(a) = &song.video
+        && allowed(&a.path) == Some(FileKind::Video)
+    {
+        names.push(a.path.clone())
+    }
+    if let Some(a) = &song.cover
+        && allowed(&a.path) == Some(FileKind::Image)
+    {
+        names.push(a.path.clone())
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// The files of one song without anything private.
 fn collect(lib: &Library, id: &str, opts: &ExportOptions) -> Result<(Song, Vec<(String, Body)>)> {
     let mut s = (*lib.require(id)?).clone();

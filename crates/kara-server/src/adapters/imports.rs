@@ -315,13 +315,13 @@ fn waits_for(
     hook: &tokio::sync::watch::Sender<Option<kara_pipeline::BeforeWork>>,
 ) -> kara_pipeline::BeforeWork {
     let rx = hook.subscribe();
-    Arc::new(move |id| {
+    Arc::new(move |id, stages| {
         let mut rx = rx.clone();
         Box::pin(async move {
             let f = rx.wait_for(Option::is_some).await.ok().and_then(|f| f.clone());
             match f {
-                Some(f) => f(id).await,
-                None => Ok(()),
+                Some(f) => f(id, stages).await,
+                None => Ok(Box::new(()) as Box<dyn std::any::Any + Send>),
             }
         })
     })
@@ -676,7 +676,9 @@ impl LazyArchives {
             return Ok(i.clone());
         }
         let i = Importer::open(&self.cfg, &self.settings).await?;
-        i.before_work(Arc::new(|_| Box::pin(async { Ok(()) })));
+        i.before_work(Arc::new(|_, _| {
+            Box::pin(async { Ok(Box::new(()) as Box<dyn std::any::Any + Send>) })
+        }));
         Ok(g.insert(i).clone())
     }
     /// Simulated imports change files directly, which the library cache does not know about.

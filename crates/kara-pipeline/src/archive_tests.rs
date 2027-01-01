@@ -940,3 +940,54 @@ async fn only_new_voices_leave_the_chart_alone() {
     assert_eq!(e.code, ErrorCode::NotFound);
     assert!(tidy_root(&r));
 }
+
+/// A video that exists only in remote storage keeps its reference when another computer redoes the
+/// song without sending a video.
+#[tokio::test]
+async fn redo_keeps_a_remote_video_reference() {
+    let r = Rig::new();
+    let lib = r.p.library();
+    full(lib, "mine", "My title");
+    let old = lib.require("mine").unwrap();
+    assert!(old.video.is_some());
+    fs::remove_file(lib.dir("mine").unwrap().join("video.mp4")).unwrap();
+
+    let other = Rig::new();
+    let olib = other.p.library();
+    full(olib, ID, "original");
+    olib.update(ID, |s| s.video = None).unwrap();
+    fs::remove_file(olib.dir(ID).unwrap().join("video.mp4")).unwrap();
+    let f = r.dir.path().join("redone.kara");
+    save(&other.p, &opts(&[ID]), None, &f);
+
+    let s =
+        r.p.import_redone(
+            &f,
+            Redone { song: "mine".into(), keep_chart: false, new_lyrics: false },
+            &Control::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.video, old.video);
+    assert!(s.readiness.video);
+    assert!(!lib.dir("mine").unwrap().join("video.mp4").exists());
+}
+
+#[test]
+fn export_lists_only_the_selected_assets() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = Library::open(d.path().join("lib")).unwrap();
+    let song = full(&lib, ID, "T");
+    let all = opts(&[ID]);
+    assert_eq!(
+        export_asset_names(&song, &all),
+        ["cover.jpg", "instrumental.flac", "original.flac", "video.mp4", "vocals.flac"]
+    );
+    let small = ExportOptions { video: false, original: false, ..all };
+    assert_eq!(
+        export_asset_names(&song, &small),
+        ["cover.jpg", "instrumental.flac", "vocals.flac"]
+    );
+    let no_cover = Song { cover: None, ..(*song).clone() };
+    assert!(!export_asset_names(&no_cover, &small).contains(&"cover.jpg".to_string()));
+}

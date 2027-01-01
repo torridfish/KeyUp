@@ -168,9 +168,18 @@ pub(crate) async fn run(p: &Arc<Pipeline>, j: &Arc<Job>) -> Result<()> {
 }
 async fn work_on(p: &Arc<Pipeline>, j: &Arc<Job>, id: &str, what: &JobKind) -> Result<()> {
     let id = id.to_string();
-    if let Some(f) = &p.before_work {
-        f(id.clone()).await?
-    }
+    let _guard = if let Some(f) = &p.before_work {
+        let stages: Vec<Stage> = lock(&j.rec)
+            .job
+            .stages
+            .iter()
+            .filter(|s| matches!(s.state, StageState::Pending | StageState::Running))
+            .map(|s| s.stage)
+            .collect();
+        Some(f(id.clone(), stages).await?)
+    } else {
+        None
+    };
     let song = p.library.require(&id)?;
     let ready = || {
         let sent = lock(&j.rec).ready_sent;

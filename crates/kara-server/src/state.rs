@@ -64,6 +64,8 @@ pub struct App {
     pub revoked: tokio::sync::broadcast::Sender<String>,
     /// Import jobs that playlist items are waiting on; the value is the (song, state) last written.
     pub list_jobs: Mutex<HashMap<Id, (Option<Id>, JobState)>>,
+    /// Songs whose chart could not be loaded from remote storage recently, until a retry is due.
+    pub outline_failures: Mutex<HashMap<Id, f64>>,
     pub uploading: Mutex<std::collections::HashSet<Id>>,
     pub exports: Mutex<HashMap<String, crate::api::archives::Ready>>,
     pub exporting: tokio::sync::Semaphore,
@@ -167,6 +169,7 @@ impl App {
             sockets: Default::default(),
             revoked: tokio::sync::broadcast::channel(64).0,
             list_jobs: Mutex::default(),
+            outline_failures: Mutex::default(),
             uploading: Mutex::default(),
             exports: Mutex::default(),
             exporting: tokio::sync::Semaphore::new(1),

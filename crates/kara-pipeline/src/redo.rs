@@ -69,16 +69,21 @@ pub(crate) fn merge(
         hide_lyrics: old.hide_lyrics,
         ..new
     };
-    // Only the sound was sent.
+    // Only the sound was sent. A video or cover that is only in remote storage keeps its reference
+    // so that the media cache can still fetch it; a local one is copied as before.
     for (was, now) in [(&old.video, &mut s.video), (&old.cover, &mut s.cover)] {
-        let Some(a) = was.as_ref().filter(|a| from.join(&a.path).is_file()) else { continue };
+        let Some(a) = was.as_ref() else { continue };
         if let Some(n) = now.take() {
             std::fs::remove_file(dir.join(n.path))?
         }
-        if std::fs::hard_link(from.join(&a.path), dir.join(&a.path)).is_err() {
-            std::fs::copy(from.join(&a.path), dir.join(&a.path))?;
+        if from.join(&a.path).is_file() {
+            if std::fs::hard_link(from.join(&a.path), dir.join(&a.path)).is_err() {
+                std::fs::copy(from.join(&a.path), dir.join(&a.path))?;
+            }
+            *now = Some(asset_in(dir, &a.path, a.gain_db)?);
+        } else {
+            *now = Some(a.clone());
         }
-        *now = Some(asset_in(dir, &a.path, a.gain_db)?);
     }
     if old.cover.is_some() {
         s.color = old.color.clone()
