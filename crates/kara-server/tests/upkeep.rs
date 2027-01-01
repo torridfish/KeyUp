@@ -212,6 +212,83 @@ async fn owner_can_look_after_the_server() {
     s.stop().await;
 }
 
+/// The largest songs use the files that are actually in each song folder, not the sizes in
+/// song.json (which may describe files kept only in remote storage).
+#[tokio::test]
+async fn storage_reports_the_local_bytes_of_each_song() {
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    let dir = |id: &str| s.dir.join("library").join(id);
+    let local_bytes = |p: &std::path::Path| -> u64 {
+        std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| {
+                let m = std::fs::symlink_metadata(e.unwrap().path()).unwrap();
+                if m.is_file() { m.len() } else { 0 }
+            })
+            .sum()
+    };
+    let bytes_of = |u: &Value, id: &str| -> f64 {
+        u["songs"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["bytes"]
+            .as_f64()
+            .unwrap()
+    };
+    let u = s.get("/storage", Some(&o)).await.1;
+    for i in 0..3 {
+        let id = format!("song-{i}");
+        let n = bytes_of(&u, &id);
+        assert_eq!(n, local_bytes(&dir(&id)) as f64, "{id}");
+        assert!(n > 200_000.0, "{id}");
+    }
+    assert_eq!(
+        u["songs"].as_array().unwrap().iter().map(|x| x["bytes"].as_f64().unwrap()).sum::<f64>(),
+        ["video", "stems", "original", "song_data"]
+            .iter()
+            .map(|k| {
+                u["categories"].as_array().unwrap().iter().find(|x| x["id"] == *k).unwrap()["bytes"]
+                    .as_f64()
+                    .unwrap()
+            })
+            .sum::<f64>()
+    );
+
+    // A file that only exists remotely is absent locally: its size in song.json must not count.
+    std::fs::remove_file(dir("song-1").join("instrumental.flac")).unwrap();
+    let file = dir("song-1").join("song.json");
+    let mut song: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    song["stems"]["instrumental"]["bytes"] = json!(12_345_678_900.0);
+    std::fs::write(&file, serde_json::to_vec(&song).unwrap()).unwrap();
+    let u = s.get("/storage", Some(&o)).await.1;
+    let one = bytes_of(&u, "song-1");
+    assert_eq!(one, local_bytes(&dir("song-1")) as f64);
+    assert!(one < 100_000.0, "remote-only file size must not count: {one}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = temp();
+        let big = outside.join("big.flac");
+        std::fs::write(&big, vec![7u8; 1_000_000]).unwrap();
+        symlink(&big, dir("song-0").join("linked.flac")).unwrap();
+        let other = temp();
+        std::fs::write(other.join("huge.flac"), vec![7u8; 1_000_000]).unwrap();
+        symlink(&other, s.dir.join("library/linked-song")).unwrap();
+        let u = s.get("/storage", Some(&o)).await.1;
+        assert_eq!(bytes_of(&u, "song-0"), local_bytes(&dir("song-0")) as f64);
+        assert!(u["songs"].as_array().unwrap().iter().all(|x| x["id"] != "linked-song"));
+        let stems = u["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "stems")
+            .unwrap()["bytes"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(stems, 400_000.0, "symlinks must not be followed");
+    }
+    s.stop().await;
+}
+
 #[tokio::test]
 async fn guests_import_only_when_allowed() {
     let s = start(Opts {

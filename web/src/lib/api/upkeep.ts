@@ -33,6 +33,8 @@ export type ToolInfo = {
 };
 export type StorageUse = {
   categories: { id: string; bytes: number }[];
+  /** Local bytes in each song folder. Missing on older servers. */
+  songs?: { id: string; bytes: number }[];
   total: number;
   library_free: number | null;
   data_free: number | null;

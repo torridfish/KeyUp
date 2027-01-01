@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import type { Song } from '@/lib/api';
 import { find, SECTIONS, canOpen } from './sections';
 import { limited, proxyOk } from './proxy';
-import { groups, part, sameDisk } from './storage';
+import { biggestSongs, groups, part, sameDisk } from './storage';
 
 const use = {
   categories: [
@@ -35,6 +36,57 @@ describe('storage', () => {
     expect(sameDisk(use)).toBe(true);
     expect(sameDisk({ ...use, data_free: 4e10 })).toBe(false);
     expect(sameDisk({ ...use, data_free: null })).toBe(true);
+  });
+  const song = (
+    id: string,
+    stems: number,
+    video = 0,
+    cover = 0,
+  ): Pick<Song, 'id' | 'stems' | 'video' | 'cover'> => ({
+    id,
+    stems: stems
+      ? {
+          instrumental: { path: 'instrumental.flac', mime: 'audio/flac', bytes: stems, gain_db: 0 },
+        }
+      : {},
+    video: video ? { path: 'video.mp4', mime: 'video/mp4', bytes: video, gain_db: 0 } : null,
+    cover: cover ? { path: 'cover.jpg', mime: 'image/jpeg', bytes: cover, gain_db: 0 } : null,
+  });
+  it('takes the largest songs from the local sizes the server counted', () => {
+    const local = {
+      ...use,
+      songs: [
+        { id: 'a', bytes: 10 },
+        { id: 'b', bytes: 50 },
+        { id: 'c', bytes: 30 },
+      ],
+    };
+    const songs = [song('a', 999, 999, 999), song('b', 1), song('c', 5)];
+    expect(biggestSongs(local, songs).map((x) => [x.song.id, x.bytes])).toEqual([
+      ['b', 50],
+      ['c', 30],
+      ['a', 10],
+    ]);
+    expect(biggestSongs(local, songs, 2).map((x) => x.song.id)).toEqual(['b', 'c']);
+  });
+  it('falls back to the sizes in the song list for older servers', () => {
+    const songs = [song('a', 1, 2, 3), song('b', 10, 0, 0), song('c', 0, 8, 1)];
+    expect(biggestSongs(use, songs).map((x) => [x.song.id, x.bytes])).toEqual([
+      ['b', 10],
+      ['c', 9],
+      ['a', 6],
+    ]);
+  });
+  it('does not use the metadata sizes when the server reports local sizes', () => {
+    const local = {
+      ...use,
+      songs: [
+        { id: 'a', bytes: 0 },
+        { id: 'b', bytes: 3 },
+      ],
+    };
+    const songs = [song('a', 999, 999, 999), song('b', 1), song('c', 5)];
+    expect(biggestSongs(local, songs).map((x) => x.bytes)).toEqual([3, 0, 0]);
   });
 });
 describe('proxy', () => {

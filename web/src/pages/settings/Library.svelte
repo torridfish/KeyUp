@@ -9,7 +9,7 @@
   import Backup from './Backup.svelte';
   import Row from './Row.svelte';
   import { label } from './sections';
-  import { groups, part, PARTS, sameDisk } from './storage';
+  import { biggestSongs, groups, part, PARTS, sameDisk } from './storage';
   import { errorText, store } from './store.svelte';
   import TextRow from './TextRow.svelte';
 
@@ -19,34 +19,31 @@
     failed = $state<string | null>(null),
     scanning = $state(false),
     run = 0,
-    top = $state.raw<{ song: Song; bytes: number }[]>([]);
+    all = $state.raw<Song[]>([]);
   /**
-   * Songs taking the most space: the server only has totals by category, so each song's size is the
-   * sum of its files in the song list.
+   * Songs taking the most space: the sizes come from the storage endpoint, which counts the files
+   * actually in each song folder. This list only supplies the names and the total number of songs.
    */
   async function count() {
     const me = ++run;
     let sum = 0,
       cursor: string | null | undefined;
-    const list: { song: Song; bytes: number }[] = [];
+    const list: Song[] = [];
     try {
       do {
         const p = await api.songs({ limit: 200, cursor });
         if (me !== run) return;
-        for (const song of p.items) {
-          const a = Object.values(song.stems).reduce((x, f) => x + (f?.bytes ?? 0), 0),
-            v = (song.video?.bytes ?? 0) + (song.cover?.bytes ?? 0);
-          list.push({ song, bytes: a + v });
-        }
+        list.push(...p.items);
         sum += p.items.length;
         cursor = p.items.length ? p.next_cursor : null;
       } while (cursor);
-      top = list.sort((x, y) => y.bytes - x.bytes).slice(0, 5);
+      all = list;
       n = sum;
     } catch {
       /* Without this list, the total usage is still available. */
     }
   }
+  const top = $derived(use ? biggestSongs(use, all) : []);
   async function load() {
     failed = null;
     void count();
