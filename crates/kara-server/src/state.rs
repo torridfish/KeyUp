@@ -268,6 +268,7 @@ impl App {
                 &new.remote_storage,
                 self.cfg.media_cache.clone(),
             ));
+            self.media_cache.enforce_limit(std::path::Path::new(&new.library_path)).await;
         }
         if new.setup_done {
             *self.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;

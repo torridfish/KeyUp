@@ -10,9 +10,9 @@ use crate::{
     library,
 };
 use kara_core::{Chart, ErrorCode, F0Track, Song};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -25,19 +25,75 @@ const INDEX_FILE: &str = ".media-cache.json";
 /// Recently used songs are protected from eviction, so a playing song or a render in progress
 /// cannot lose its files underneath it.
 const PROTECT_RECENT_MS: f64 = 10.0 * 60.0 * 1000.0;
+/// Metadata JSON files are fetched without a size in `song.json`; refuse anything larger.
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The size and modification time of a downloaded file. An entry is only evicted when the file
+/// still looks exactly like the copy this cache stored; a file replaced by the pipeline or by a
+/// reimport is local data and must never be deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    bytes: u64,
+    modified_ns: u64,
+}
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let since = modified.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self { bytes: meta.len(), modified_ns: since.as_nanos().min(u64::MAX as u128) as u64 })
+    }
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        Self::of(meta).as_ref() == Some(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum StoredEntries {
+    Stamped(BTreeMap<String, FileStamp>),
+    /// Old index format with only file names. Without a signature a file cannot be proven to be
+    /// a cache download, so those entries are forgotten instead of risking a local file.
+    Legacy(BTreeSet<String>),
+}
+fn deserialize_files<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, BTreeMap<String, FileStamp>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = HashMap::<String, StoredEntries>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(id, entries)| match entries {
+            StoredEntries::Stamped(files) if !files.is_empty() => Some((id, files)),
+            _ => None,
+        })
+        .collect())
+}
 #[derive(Default, Serialize, Deserialize)]
 struct IndexFile {
-    #[serde(default)]
-    files: HashMap<String, BTreeSet<String>>,
+    #[serde(default, deserialize_with = "deserialize_files")]
+    files: HashMap<String, BTreeMap<String, FileStamp>>,
+}
+#[derive(Default)]
+struct LibraryState {
+    /// Files this cache downloaded, with the signature they had; only these may be evicted.
+    files: HashMap<String, BTreeMap<String, FileStamp>>,
+    /// Last time a song was used, in milliseconds since the Unix epoch.
+    last_used: HashMap<String, f64>,
+    /// Whether `.media-cache.json` for this library has been read.
+    loaded: bool,
 }
 #[derive(Default)]
 struct State {
-    library: Option<PathBuf>,
-    /// Files this cache downloaded; only these may be evicted.
-    files: HashMap<String, BTreeSet<String>>,
-    /// Last time a song was used, in milliseconds since the Unix epoch.
-    last_used: HashMap<String, f64>,
+    /// Cache state is kept per library, so a path change cannot leak entries between indexes.
+    libraries: HashMap<PathBuf, LibraryState>,
+}
+impl State {
+    fn library_mut(&mut self, path: &Path) -> &mut LibraryState {
+        self.libraries.entry(path.to_path_buf()).or_default()
+    }
 }
 struct Part {
     path: PathBuf,
@@ -68,6 +124,8 @@ struct Inner {
     /// Songs that are actively being used, such as a mix being rendered.
     holds: Mutex<HashMap<String, usize>>,
     evicting: tokio::sync::Mutex<()>,
+    /// Serializes index writes so an older snapshot cannot overwrite a newer one.
+    saving: tokio::sync::Mutex<()>,
 }
 pub struct MediaCache {
     inner: Arc<Inner>,
@@ -108,6 +166,7 @@ impl MediaCache {
                 locks: Mutex::new(HashMap::new()),
                 holds: Mutex::new(HashMap::new()),
                 evicting: tokio::sync::Mutex::new(()),
+                saving: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -124,15 +183,23 @@ impl MediaCache {
     }
     /// Record that a song was used, so it is not the first one evicted.
     pub fn touch(&self, id: &str) {
-        self.inner.touch(id);
+        self.inner.touch(None, id);
     }
-    /// Keep a song's media until the returned value is dropped.
+    /// Keep a song's media until the returned value is dropped. The count is always incremented,
+    /// even while the cache is disabled, so a later `Drop` cannot cancel another hold.
     pub fn hold(&self, id: &str) -> MediaCacheHold {
-        if self.inner.enabled() {
-            let mut g = self.inner.holds.lock().unwrap_or_else(|e| e.into_inner());
-            *g.entry(id.to_owned()).or_insert(0) += 1;
-        }
+        let mut g = self.inner.holds.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(id.to_owned()).or_insert(0) += 1;
         MediaCacheHold { inner: self.inner.clone(), id: id.to_owned() }
+    }
+    /// Evict cached songs above the current `cache_songs` limit immediately. Call after a
+    /// configuration change lowers the limit.
+    pub async fn enforce_limit(&self, library_path: &Path) {
+        if !self.enabled() {
+            return;
+        }
+        self.inner.sync_index(library_path).await;
+        self.inner.evict(library_path, "").await;
     }
     /// Make sure the files used by `SongPaths::slots()` are local: the instrumental (or the
     /// original when there is no instrumental), the lead (or the vocals when there is no lead),
@@ -194,8 +261,10 @@ impl MediaCache {
     #[cfg(test)]
     fn age_all(&self, ms: f64) {
         let mut g = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        for v in g.last_used.values_mut() {
-            *v -= ms;
+        for library in g.libraries.values_mut() {
+            for v in library.last_used.values_mut() {
+                *v -= ms;
+            }
         }
     }
 }
@@ -206,17 +275,27 @@ impl Inner {
     fn config(&self) -> Option<MediaCacheConfig> {
         self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    fn touch(&self, id: &str) {
+    fn touch(&self, library_path: Option<&Path>, id: &str) {
         if !self.enabled() {
             return;
         }
+        let now = crate::util::now_ms();
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.last_used.insert(id.to_owned(), crate::util::now_ms());
+        match library_path {
+            Some(path) => {
+                g.library_mut(path).last_used.insert(id.to_owned(), now);
+            }
+            None => {
+                for library in g.libraries.values_mut() {
+                    library.last_used.insert(id.to_owned(), now);
+                }
+            }
+        }
     }
     async fn sync_index(&self, library_path: &Path) {
         let need = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.library.as_deref() != Some(library_path)
+            !g.libraries.get(library_path).is_some_and(|library| library.loaded)
         };
         if !need {
             return;
@@ -227,16 +306,18 @@ impl Inner {
             .and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok())
             .unwrap_or_default();
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.library.as_deref() != Some(library_path) {
-            g.library = Some(library_path.to_path_buf());
-            g.files = data.files;
-            g.last_used.clear();
+        let library = g.library_mut(library_path);
+        if !library.loaded {
+            library.files = data.files;
+            library.loaded = true;
         }
     }
     async fn save_index(&self, library_path: &Path) {
+        let _serial = self.saving.lock().await;
         let data = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            serde_json::to_vec(&IndexFile { files: g.files.clone() })
+            let Some(library) = g.libraries.get(library_path) else { return };
+            serde_json::to_vec(&IndexFile { files: library.files.clone() })
         };
         let Ok(data) = data else { return };
         let path = library_path.join(INDEX_FILE);
@@ -260,7 +341,7 @@ impl Inner {
         let path = dir.join(name);
         if path.is_file() {
             if !is_metadata(name) {
-                this.touch(id);
+                this.touch(Some(library_path), id);
             }
             return Ok(path);
         }
@@ -337,7 +418,7 @@ impl Inner {
         let guard = lock.lock_owned().await;
         if path.is_file() {
             if !is_metadata(name) {
-                this.touch(id);
+                this.touch(Some(library_path), id);
             }
             return Ok(path);
         }
@@ -394,6 +475,20 @@ impl Inner {
             tracing::warn!("media cache fetch {id}/{name}: HTTP {}", status.as_u16());
             return Err(AppError::new(ErrorCode::SourceUnavailable, "media source is unavailable"));
         }
+        let is_meta = is_metadata(&name);
+        let limit = if expected > 0.0 {
+            Some(expected.round() as u64)
+        } else if is_meta {
+            Some(MAX_METADATA_BYTES)
+        } else {
+            None
+        };
+        if let Some(limit) = limit
+            && resp.content_length().is_some_and(|n| n > limit)
+        {
+            tracing::warn!("media cache fetch {id}/{name}: larger than {limit} bytes");
+            return Err(size_error(is_meta));
+        }
         let tmp = dir
             .join(format!(".{name}.{}.part", crate::util::hex(&crate::util::random_bytes::<6>())));
         let mut part = Part::new(tmp.clone());
@@ -405,6 +500,12 @@ impl Inner {
                 AppError::new(ErrorCode::SourceUnavailable, "media source is unavailable")
             })? {
                 written += chunk.len() as u64;
+                if let Some(limit) = limit
+                    && written > limit
+                {
+                    tracing::warn!("media cache fetch {id}/{name}: more than {limit} bytes");
+                    return Err(size_error(is_meta));
+                }
                 f.write_all(&chunk).await?;
             }
             f.sync_all().await?;
@@ -416,12 +517,9 @@ impl Inner {
             tracing::warn!(
                 "media cache fetch {id}/{name}: expected {expected} bytes, got {written}"
             );
-            return Err(AppError::new(
-                ErrorCode::SourceUnavailable,
-                "media source returned a different size",
-            ));
+            return Err(size_error(false));
         }
-        if is_metadata(&name) {
+        if is_meta {
             let bytes = tokio::fs::read(&tmp).await.map_err(AppError::internal)?;
             let valid = match name.as_str() {
                 "chart.json" => serde_json::from_slice::<Chart>(&bytes).is_ok(),
@@ -436,16 +534,33 @@ impl Inner {
                 ));
             }
         }
-        tokio::fs::rename(&tmp, &dir.join(&name)).await.map_err(AppError::internal)?;
-        part.disarm();
-        if is_metadata(&name) {
+        let target = dir.join(&name);
+        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+            // Something else, such as the pipeline, created the file while it was downloading.
+            // Keep the local file; dropping `part` removes the temporary copy.
             return Ok(());
         }
-        {
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.files.entry(id.clone()).or_default().insert(name.clone());
+        tokio::fs::rename(&tmp, &target).await.map_err(AppError::internal)?;
+        part.disarm();
+        if is_meta {
+            return Ok(());
         }
-        self.touch(&id);
+        let stamp = match tokio::fs::metadata(&target).await {
+            Ok(m) => FileStamp::of(&m),
+            Err(e) => {
+                tracing::warn!("media cache fetch {id}/{name}: metadata: {e}");
+                None
+            }
+        };
+        if let Some(stamp) = stamp {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.library_mut(&library_path)
+                .files
+                .entry(id.clone())
+                .or_default()
+                .insert(name.clone(), stamp);
+        }
+        self.touch(Some(&library_path), &id);
         self.save_index(&library_path).await;
         self.evict(&library_path, &id).await;
         self.save_index(&library_path).await;
@@ -453,7 +568,8 @@ impl Inner {
     }
     /// Remove media files from least-recently-used songs until at most `songs` songs have media.
     /// Metadata files, local-only songs, recent songs, held songs and the song being fetched are
-    /// never removed.
+    /// never removed. A file is only removed when its size and modification time still match the
+    /// copy this cache stored.
     async fn evict(&self, library_path: &Path, keep: &str) {
         let Some(cfg) = self.config() else { return };
         let _one = self.evicting.lock().await;
@@ -462,38 +578,49 @@ impl Inner {
             let g = self.holds.lock().unwrap_or_else(|e| e.into_inner());
             g.iter().filter(|(_, n)| **n > 0).map(|(k, _)| k.clone()).collect()
         };
-        let snapshot: Vec<(String, BTreeSet<String>, f64)> = {
+        let snapshot: Vec<(String, BTreeMap<String, FileStamp>, f64)> = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.files
+            let Some(library) = g.libraries.get(library_path) else { return };
+            library
+                .files
                 .iter()
                 .map(|(id, files)| {
-                    (id.clone(), files.clone(), g.last_used.get(id).copied().unwrap_or(0.0))
+                    (id.clone(), files.clone(), library.last_used.get(id).copied().unwrap_or(0.0))
                 })
                 .collect()
         };
         let lib = library_path.to_path_buf();
-        let info = tokio::task::spawn_blocking(move || {
-            let mut out: Vec<(f64, String, Vec<String>)> = Vec::new();
+        let (info, stale): (
+            Vec<(f64, String, Vec<(String, FileStamp)>)>,
+            Vec<(String, String, FileStamp)>,
+        ) = tokio::task::spawn_blocking(move || {
+            let mut out: Vec<(f64, String, Vec<(String, FileStamp)>)> = Vec::new();
+            let mut stale: Vec<(String, String, FileStamp)> = Vec::new();
             for (id, files, last) in snapshot {
-                if !crate::util::is_id(&id) {
-                    continue;
-                }
                 let dir = lib.join(&id);
-                if !dir.join("song.json").is_file() {
+                if !crate::util::is_id(&id) || !dir.join("song.json").is_file() {
+                    for (name, stamp) in files {
+                        stale.push((id.clone(), name, stamp));
+                    }
                     continue;
                 }
                 let mut existing = Vec::new();
                 let mut newest = 0.0f64;
-                for name in files {
+                for (name, stamp) in files {
                     if !valid_name(&name) {
+                        stale.push((id.clone(), name, stamp));
                         continue;
                     }
                     let p = dir.join(&name);
-                    let Ok(m) = fs::metadata(&p) else { continue };
-                    if !m.is_file() {
+                    let Ok(m) = fs::metadata(&p) else {
+                        stale.push((id.clone(), name, stamp));
+                        continue;
+                    };
+                    if !m.is_file() || !stamp.matches(&m) {
+                        stale.push((id.clone(), name, stamp));
                         continue;
                     }
-                    existing.push(name);
+                    existing.push((name, stamp));
                     let t = m
                         .modified()
                         .ok()
@@ -505,10 +632,29 @@ impl Inner {
                     out.push((if last > 0.0 { last } else { newest }, id, existing));
                 }
             }
-            out
+            (out, stale)
         })
         .await
         .unwrap_or_default();
+        let had_stale = !stale.is_empty();
+        if had_stale {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(library) = g.libraries.get_mut(library_path) {
+                for (id, name, stamp) in stale {
+                    let mut empty = false;
+                    if let Some(files) = library.files.get_mut(&id) {
+                        if files.get(&name) == Some(&stamp) {
+                            files.remove(&name);
+                        }
+                        empty = files.is_empty();
+                    }
+                    if empty {
+                        library.files.remove(&id);
+                        library.last_used.remove(&id);
+                    }
+                }
+            }
+        }
         let mut cached = info;
         cached.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut victims = Vec::new();
@@ -521,47 +667,88 @@ impl Inner {
             victims.push(cached.remove(pos));
         }
         if victims.is_empty() {
+            if had_stale {
+                self.save_index(library_path).await;
+            }
             return;
         }
-        let victim_files: Vec<(String, Vec<String>)> =
+        let victim_files: Vec<(String, Vec<(String, FileStamp)>)> =
             victims.iter().map(|(_, id, files)| (id.clone(), files.clone())).collect();
         let lib = library_path.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
+        let cleared: Vec<(String, String, FileStamp)> = tokio::task::spawn_blocking(move || {
+            let mut cleared = Vec::new();
             for (id, files) in victim_files {
                 let dir = lib.join(&id);
                 if !dir.join("song.json").is_file() {
                     continue;
                 }
-                for name in files {
+                for (name, stamp) in files {
                     if !valid_name(&name) {
                         continue;
                     }
                     let p = dir.join(&name);
-                    if let Err(e) = fs::remove_file(&p)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!("media cache: could not remove {}: {e}", p.display());
+                    let m = match fs::metadata(&p) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            cleared.push((id.clone(), name, stamp));
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!("media cache: could not inspect {}: {e}", p.display());
+                            continue;
+                        }
+                    };
+                    if !m.is_file() || !stamp.matches(&m) {
+                        // Replaced by the pipeline or a reimport: keep the local file.
+                        cleared.push((id.clone(), name, stamp));
+                        continue;
+                    }
+                    match fs::remove_file(&p) {
+                        Ok(()) => cleared.push((id.clone(), name, stamp)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            cleared.push((id.clone(), name, stamp))
+                        }
+                        Err(e) => {
+                            tracing::warn!("media cache: could not remove {}: {e}", p.display());
+                        }
                     }
                 }
             }
+            cleared
         })
-        .await;
+        .await
+        .unwrap_or_default();
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, id, files) in &victims {
-                if let Some(set) = g.files.get_mut(id) {
-                    for f in files {
-                        set.remove(f);
+            if let Some(library) = g.libraries.get_mut(library_path) {
+                for (id, name, stamp) in &cleared {
+                    let mut empty = false;
+                    if let Some(files) = library.files.get_mut(id) {
+                        if files.get(name) == Some(stamp) {
+                            files.remove(name);
+                        }
+                        empty = files.is_empty();
                     }
-                    if set.is_empty() {
-                        g.files.remove(id);
-                        g.last_used.remove(id);
+                    if empty {
+                        library.files.remove(id);
+                        library.last_used.remove(id);
                     }
                 }
             }
         }
         self.save_index(library_path).await;
     }
+}
+
+fn size_error(metadata: bool) -> AppError {
+    AppError::new(
+        ErrorCode::SourceUnavailable,
+        if metadata {
+            "media source returned too large metadata"
+        } else {
+            "media source returned a different size"
+        },
+    )
 }
 
 fn normalize_config(cfg: Option<MediaCacheConfig>) -> Option<MediaCacheConfig> {
@@ -635,7 +822,22 @@ mod tests {
                         return (StatusCode::INTERNAL_SERVER_ERROR, "failed").into_response();
                     }
                     if name == "slow.flac" {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if id == "huge" && name == "chart.json" {
+                        let huge = "x".repeat(MAX_METADATA_BYTES as usize + 1);
+                        return (StatusCode::OK, huge).into_response();
+                    }
+                    if name == "big.flac" {
+                        // No content-length: the streaming limit itself must stop the download.
+                        let chunk = bytes::Bytes::from("x".repeat(64));
+                        let stream = futures_util::stream::iter(
+                            (0..64).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap();
                     }
                     if name == "chart.json" {
                         let chart = json!({
@@ -683,11 +885,32 @@ mod tests {
     fn library() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kara-media-{}", crate::util::new_id()));
         for id in ["song-0", "song-1", "song-2"] {
-            let d = dir.join(id);
+            let d = dir.join(&id);
             fs::create_dir_all(&d).unwrap();
-            write_song(&d, id, &["instrumental.flac", "missing.flac", "fail.flac", "slow.flac"]);
+            write_song(
+                &d,
+                id,
+                &["instrumental.flac", "missing.flac", "fail.flac", "slow.flac", "big.flac"],
+            );
         }
         dir
+    }
+    fn cached(cache: &MediaCache, lib: &Path) -> HashMap<String, BTreeMap<String, FileStamp>> {
+        cache
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .libraries
+            .get(lib)
+            .map(|l| l.files.clone())
+            .unwrap_or_default()
+    }
+    fn no_part_files(dir: &Path) -> bool {
+        !fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".part"))
     }
     fn config(source: String, songs: usize) -> Option<MediaCacheConfig> {
         Some(MediaCacheConfig {
@@ -818,7 +1041,7 @@ mod tests {
         fs::remove_file(lib.join("song-0/chart.json")).unwrap();
         let chart = cache.ensure(&lib, "song-0", "chart.json").await.unwrap();
         assert!(chart.is_file());
-        assert!(!cache.inner.state.lock().unwrap().files.contains_key("song-0"));
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
         fs::write(&chart, b"edited chart").unwrap();
         cache.inner.evict(&lib, "song-0").await;
         assert_eq!(fs::read(&chart).unwrap(), b"edited chart");
@@ -899,6 +1122,245 @@ mod tests {
         cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
         assert!(!lib.join("song-0/instrumental.flac").exists());
         assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_locally_replaced_cache_files() {
+        let (source, hits) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source, 2));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let p = lib.join("song-0/instrumental.flac");
+        let original = fs::read(&p).unwrap();
+        // Same size, newer modification time: exactly what a pipeline replacement looks like.
+        let replacement: &[u8] = b"local-regenerated-stems!";
+        assert_eq!(replacement.len(), original.len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fs::write(&p, replacement).unwrap();
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.inner.evict(&lib, "song-2").await;
+        assert_eq!(fs::read(&p).unwrap(), replacement);
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        // A later fetch keeps the local file and does not download over it.
+        let before = hits.load(Ordering::SeqCst);
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        assert_eq!(fs::read(&p).unwrap(), replacement);
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reimport_with_same_id_does_not_inherit_cache_entry() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source, 1));
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        fs::remove_dir_all(lib.join("song-0")).unwrap();
+        let dir = lib.join("song-0");
+        fs::create_dir_all(&dir).unwrap();
+        write_song(&dir, "song-0", &["instrumental.flac"]);
+        let replacement: &[u8] = b"local-regenerated-stems!";
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fs::write(dir.join("instrumental.flac"), replacement).unwrap();
+        cache.ensure(&lib, "song-1", "instrumental.flac").await.unwrap();
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.inner.evict(&lib, "song-1").await;
+        assert_eq!(fs::read(dir.join("instrumental.flac")).unwrap(), replacement);
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_index_entries_are_forgotten_not_evicted() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let legacy = json!({"files": {"song-0": ["instrumental.flac"]}});
+        fs::write(lib.join(INDEX_FILE), legacy.to_string()).unwrap();
+        let local = lib.join("song-0/instrumental.flac");
+        fs::write(&local, b"important local file").unwrap();
+        let cache = MediaCache::new(config(source, 1));
+        cache.ensure(&lib, "song-1", "instrumental.flac").await.unwrap();
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.inner.evict(&lib, "song-1").await;
+        assert_eq!(fs::read(&local).unwrap(), b"important local file");
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_index_after_touching_a_local_file() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let local = lib.join("song-0/instrumental.flac");
+        fs::write(&local, b"local").unwrap();
+        let stamp = FileStamp::of(&fs::metadata(&local).unwrap()).unwrap();
+        let index = IndexFile {
+            files: HashMap::from([(
+                "song-0".to_owned(),
+                BTreeMap::from([("instrumental.flac".to_owned(), stamp)]),
+            )]),
+        };
+        fs::write(lib.join(INDEX_FILE), serde_json::to_vec(&index).unwrap()).unwrap();
+        let cache = MediaCache::new(config(source, 2));
+        // Touching an existing local file creates state before the index is read.
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        cache.ensure(&lib, "song-1", "instrumental.flac").await.unwrap();
+        assert!(cached(&cache, &lib).contains_key("song-0"));
+        assert!(cached(&cache, &lib).contains_key("song-1"));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hold_counts_while_cache_is_disabled() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(None);
+        let early = cache.hold("song-0");
+        cache.set_config(config(source, 1));
+        let active = cache.hold("song-0");
+        drop(early);
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        cache.ensure(&lib, "song-1", "instrumental.flac").await.unwrap();
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.inner.evict(&lib, "song-1").await;
+        assert!(lib.join("song-0/instrumental.flac").exists());
+        drop(active);
+        cache.inner.evict(&lib, "song-1").await;
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lowering_cache_size_evicts_immediately() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source.clone(), 3));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.set_config(config(source, 1));
+        cache.enforce_limit(&lib).await;
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        assert!(!lib.join("song-1/instrumental.flac").exists());
+        assert!(lib.join("song-2/instrumental.flac").exists());
+        assert!(lib.join("song-0/song.json").exists());
+        assert_eq!(cached(&cache, &lib).len(), 1);
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_delete_keeps_index_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source, 2));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        let dir = lib.join("song-0");
+        let probe = dir.join("probe");
+        fs::write(&probe, b"probe").unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::remove_file(&probe).is_ok() {
+            // Privileged environments ignore directory permissions.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            fs::remove_dir_all(lib).unwrap();
+            return;
+        }
+        cache.inner.evict(&lib, "song-2").await;
+        assert!(dir.join("instrumental.flac").exists());
+        assert!(
+            cached(&cache, &lib)
+                .get("song-0")
+                .is_some_and(|files| files.contains_key("instrumental.flac"))
+        );
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib.join(INDEX_FILE)).unwrap()).unwrap();
+        assert!(index["files"].get("song-0").is_some());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let _ = fs::remove_file(&probe);
+        cache.inner.evict(&lib, "song-2").await;
+        assert!(!dir.join("instrumental.flac").exists());
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib.join(INDEX_FILE)).unwrap()).unwrap();
+        assert!(index["files"].get("song-0").is_none());
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn keeps_index_state_per_library_and_serializes_saves() {
+        let (source, _) = remote().await;
+        let lib_a = library();
+        let lib_b = library();
+        let cache = Arc::new(MediaCache::new(config(source, 2)));
+        let ca = cache.clone();
+        let la = lib_a.clone();
+        let slow =
+            tokio::spawn(async move { ca.ensure(&la, "song-0", "slow.flac").await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cache.ensure(&lib_b, "song-0", "instrumental.flac").await.unwrap();
+        slow.await.unwrap();
+        let index_a: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib_a.join(INDEX_FILE)).unwrap()).unwrap();
+        let index_b: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib_b.join(INDEX_FILE)).unwrap()).unwrap();
+        assert!(index_a["files"]["song-0"].get("slow.flac").is_some());
+        assert!(index_a["files"]["song-0"].get("instrumental.flac").is_none());
+        assert!(index_b["files"]["song-0"].get("instrumental.flac").is_some());
+        assert!(index_b["files"]["song-0"].get("slow.flac").is_none());
+        assert!(cached(&cache, &lib_a).contains_key("song-0"));
+        assert!(cached(&cache, &lib_b).contains_key("song-0"));
+
+        // Concurrent downloads in one library all end up in the saved index.
+        let handles: Vec<_> = ["song-0", "song-1", "song-2"]
+            .into_iter()
+            .map(|id| {
+                let c = cache.clone();
+                let l = lib_a.clone();
+                tokio::spawn(async move { c.ensure(&l, id, "instrumental.flac").await.unwrap() })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(lib_a.join(INDEX_FILE)).unwrap()).unwrap();
+        for id in ["song-0", "song-1", "song-2"] {
+            assert!(index["files"][id].get("instrumental.flac").is_some(), "{id}");
+        }
+        fs::remove_dir_all(lib_a).unwrap();
+        fs::remove_dir_all(lib_b).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_media_and_metadata() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source, 2));
+        let err = cache.ensure(&lib, "song-0", "big.flac").await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+        assert!(!lib.join("song-0/big.flac").exists());
+        assert!(no_part_files(&lib.join("song-0")));
+        // Metadata has no size in song.json and is capped separately.
+        let huge = lib.join("huge");
+        fs::create_dir_all(&huge).unwrap();
+        write_song(&huge, "huge", &["instrumental.flac"]);
+        fs::remove_file(huge.join("chart.json")).unwrap();
+        let err = cache.ensure(&lib, "huge", "chart.json").await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+        assert!(!huge.join("chart.json").exists());
+        assert!(no_part_files(&huge));
         fs::remove_dir_all(lib).unwrap();
     }
 }
