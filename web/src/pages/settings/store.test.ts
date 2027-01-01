@@ -20,9 +20,14 @@ const settings = (remote: Partial<AppSettings['remote_storage']> = {}) =>
     remote_storage: {
       enabled: false,
       url: '',
+      mode: 'http' as const,
       token: '',
       has_token: false,
       token_dropped: false,
+      username: '',
+      password: '',
+      has_password: false,
+      password_dropped: false,
       cache_songs: 3,
       ...remote,
     },
@@ -46,5 +51,20 @@ describe('settings store', () => {
     net.patchSettings.mockResolvedValueOnce(settings({ has_token: true }));
     expect(await store.save(patch({ token: 'secret' }))).toBe(true);
     expect(vi.mocked(toast)).not.toHaveBeenCalled();
+  });
+
+  it('shows a notice when the storage host change dropped the saved WebDAV password', async () => {
+    net.patchSettings.mockResolvedValueOnce(settings({ password_dropped: true }));
+    expect(await store.save(patch({ url: 'https://other.example' }))).toBe(true);
+    expect(vi.mocked(toast)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast).mock.calls[0][0]).toBe(t('settings.remote.password_dropped'));
+  });
+
+  it('shows both notices when both stored secrets were dropped', async () => {
+    net.patchSettings.mockResolvedValueOnce(
+      settings({ token_dropped: true, password_dropped: true }),
+    );
+    expect(await store.save(patch({ url: 'https://other.example' }))).toBe(true);
+    expect(vi.mocked(toast)).toHaveBeenCalledTimes(2);
   });
 });

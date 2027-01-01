@@ -41,12 +41,31 @@ impl Range {
     }
 }
 
-/// One remote storage: a base URL and an optional bearer token.
+/// One remote storage: a base URL, its mode and optional credentials.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct MediaSourceConfig {
     pub url: String,
     #[serde(default)]
     pub token: Option<String>,
+    /// HTTP (read-only) or WebDAV. Environment catalogs without a mode keep the old HTTP
+    /// behaviour.
+    #[serde(default)]
+    pub mode: kara_core::RemoteStorageMode,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+impl MediaSourceConfig {
+    pub fn http(url: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            url: url.into(),
+            token,
+            mode: kara_core::RemoteStorageMode::Http,
+            username: None,
+            password: None,
+        }
+    }
 }
 /// Optional per-song overrides selecting a storage source for metadata or media.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
@@ -92,10 +111,18 @@ pub fn media_cache_config(
         return fallback;
     }
     let token = Some(settings.token.trim().to_owned()).filter(|t| !t.is_empty());
+    let username = Some(settings.username.trim().to_owned()).filter(|u| !u.is_empty());
+    let password = Some(settings.password.trim().to_owned()).filter(|p| !p.is_empty());
     Some(MediaCacheConfig {
         sources: std::collections::HashMap::from([(
             "settings".to_owned(),
-            MediaSourceConfig { url: url.to_owned(), token },
+            MediaSourceConfig {
+                url: url.to_owned(),
+                token,
+                mode: settings.mode,
+                username,
+                password: password,
+            },
         )]),
         default_source: Some("settings".to_owned()),
         songs: std::collections::HashMap::new(),
@@ -234,7 +261,7 @@ impl ServerConfig {
             c.media_cache = Some(MediaCacheConfig {
                 sources: std::collections::HashMap::from([(
                     "default".to_owned(),
-                    MediaSourceConfig { url: source, token },
+                    MediaSourceConfig::http(source, token),
                 )]),
                 default_source: Some("default".to_owned()),
                 songs: std::collections::HashMap::new(),
@@ -253,7 +280,7 @@ mod tests {
         MediaCacheConfig {
             sources: std::collections::HashMap::from([(
                 "env".to_owned(),
-                MediaSourceConfig { url: "https://env.example".into(), token: None },
+                MediaSourceConfig::http("https://env.example", None),
             )]),
             default_source: Some("env".to_owned()),
             songs: std::collections::HashMap::new(),
@@ -270,6 +297,7 @@ mod tests {
             has_token: false,
             token_dropped: false,
             cache_songs: 5,
+            ..Default::default()
         };
         let cfg = media_cache_config(&s, Some(fallback())).unwrap();
         assert_eq!(cfg.default_source.as_deref(), Some("settings"));

@@ -7,6 +7,7 @@ import type {
   MusicServer,
   PlexPin,
   PlexSignIn,
+  RemoteStorageMode,
 } from './types';
 
 /**
@@ -59,6 +60,64 @@ export type FolderCheck = {
   free_bytes: number | null;
   fits: boolean;
 };
+export type StorageCapabilities = {
+  configured: boolean;
+  mode: RemoteStorageMode;
+  url: string;
+  reachable: boolean;
+  readable: boolean;
+  webdav: boolean;
+  writable: boolean;
+  error: string | null;
+};
+export type SongSyncResult = {
+  song_id: string;
+  downloaded: string[];
+  uploaded: string[];
+  skipped: string[];
+  conflicts: string[];
+  errors: string[];
+};
+export type FileConflict = {
+  song_id: string;
+  file: string;
+  reason: string;
+  local_bytes: number | null;
+  remote_bytes: number | null;
+  local_modified_ms: number | null;
+  remote_modified_ms: number | null;
+};
+export type FileError = {
+  song_id: string | null;
+  file: string | null;
+  message: string;
+};
+export type SyncCounts = {
+  songs: number;
+  downloaded: number;
+  uploaded: number;
+  skipped: number;
+  conflicts: number;
+  errors: number;
+};
+export type SyncReport = {
+  /** prefetch, sync or upload */
+  kind: string;
+  started_at: number;
+  finished_at: number;
+  songs: SongSyncResult[];
+  conflicts: FileConflict[];
+  errors: FileError[];
+  counts: SyncCounts;
+};
+export type RemoteStorageStatus = {
+  configured: boolean;
+  enabled: boolean;
+  mode: RemoteStorageMode;
+  url: string;
+  capabilities: StorageCapabilities | null;
+  last_sync: SyncReport | null;
+};
 export type TokenScope = 'read' | 'control';
 export type ApiToken = {
   id: string;
@@ -101,6 +160,11 @@ export const upkeep = {
   updateTool: (id: ToolId) => post<ToolInfo[]>(`/tools/${id}/update`),
   rollbackTool: (id: ToolId) => post<ToolInfo[]>(`/tools/${id}/rollback`),
   storage: () => get<StorageUse>('/storage'),
+  remoteStatus: () => get<RemoteStorageStatus>('/storage/status'),
+  remoteProbe: () => post<StorageCapabilities>('/storage/probe'),
+  remotePrefetch: () => post<SyncReport>('/storage/prefetch'),
+  remoteSync: () => post<SyncReport>('/storage/sync'),
+  remoteUpload: () => post<SyncReport>('/storage/upload'),
   rescan: () => post<{ songs: number }>('/library/rescan'),
   tokens: () => get<ApiToken[]>('/tokens'),
   /** `token` can be seen only this once. */

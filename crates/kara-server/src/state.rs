@@ -33,6 +33,8 @@ pub struct App {
     pub services: Services,
     /// Metadata stays in the library; missing media files are fetched on demand and evicted LRU.
     pub media_cache: crate::media_cache::MediaCache,
+    /// Cached remote-storage capabilities and last prefetch/sync report.
+    pub storage_sync: crate::storage_sync::SyncState,
     /// The layer that hands imports to a compute host, which is `services.imports`.
     pub remote: Arc<crate::compute::remote::Remote>,
     /// State while processing for another computer.
@@ -155,6 +157,7 @@ impl App {
             voices: Arc::new(voices),
             services,
             media_cache,
+            storage_sync: Default::default(),
             remote,
             share: Default::default(),
             limiter: Limiter::default(),
@@ -264,6 +267,7 @@ impl App {
         settings::save(&self.cfg, &new)?;
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new.clone());
         if old.remote_storage != new.remote_storage {
+            self.storage_sync.reset();
             self.media_cache.set_config(crate::config::media_cache_config(
                 &new.remote_storage,
                 self.cfg.media_cache.clone(),

@@ -476,23 +476,12 @@ impl Inner {
         expected: f64,
         source: MediaSourceConfig,
     ) -> ApiResult<()> {
-        let url = format!("{}/{id}/{name}", source.url);
-        let mut req = self.client.get(&url);
-        if let Some(token) = &source.token {
-            req = req.bearer_auth(token);
-        }
-        let mut resp = req.send().await.map_err(|e| {
-            tracing::warn!("media cache fetch {id}/{name}: {e}");
-            AppError::new(ErrorCode::SourceUnavailable, "media source is unavailable")
-        })?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(AppError::not_found("file"));
-        }
-        if !status.is_success() {
-            tracing::warn!("media cache fetch {id}/{name}: HTTP {}", status.as_u16());
-            return Err(AppError::new(ErrorCode::SourceUnavailable, "media source is unavailable"));
-        }
+        let cfg = crate::remote_storage::RemoteStorageConfig::from_source(&source);
+        let adapter = crate::remote_storage::adapter_with_client(&cfg, self.client.clone());
+        let mut resp = adapter
+            .get(&format!("{id}/{name}"))
+            .await?
+            .ok_or_else(|| AppError::not_found("file"))?;
         let is_meta = is_metadata(&name);
         let limit = if expected > 0.0 {
             Some(expected.round() as u64)
@@ -1038,10 +1027,7 @@ mod tests {
     }
     fn config(source: String, songs: usize) -> Option<MediaCacheConfig> {
         Some(MediaCacheConfig {
-            sources: HashMap::from([(
-                "default".to_owned(),
-                MediaSourceConfig { url: source, token: None },
-            )]),
+            sources: HashMap::from([("default".to_owned(), MediaSourceConfig::http(source, None))]),
             default_source: Some("default".to_owned()),
             songs: HashMap::new(),
             cache_songs: songs,
@@ -1147,8 +1133,8 @@ mod tests {
         let lib = library();
         let cfg = Some(MediaCacheConfig {
             sources: HashMap::from([
-                ("meta".to_owned(), MediaSourceConfig { url: meta_source, token: None }),
-                ("media".to_owned(), MediaSourceConfig { url: media_source, token: None }),
+                ("meta".to_owned(), MediaSourceConfig::http(meta_source, None)),
+                ("media".to_owned(), MediaSourceConfig::http(media_source, None)),
             ]),
             default_source: None,
             songs: HashMap::from([(

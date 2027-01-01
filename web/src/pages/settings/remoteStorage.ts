@@ -1,4 +1,4 @@
-import type { RemoteStorageSettings } from '@/lib/api';
+import type { RemoteStorageMode, RemoteStorageSettings, StorageCapabilities } from '@/lib/api';
 
 export const REMOTE_CACHE_MIN = 1;
 export const REMOTE_CACHE_MAX = 1000;
@@ -26,11 +26,29 @@ export function urlProblem(url: string): UrlProblem | null {
 export const clampCacheSongs = (n: number) =>
   Math.min(REMOTE_CACHE_MAX, Math.max(REMOTE_CACHE_MIN, Math.trunc(n) || REMOTE_CACHE_MIN));
 
-export type RemoteStorageChange = Partial<Omit<RemoteStorageSettings, 'token'>> & {
+export type RemoteStorageChange = Partial<Omit<RemoteStorageSettings, 'token' | 'password'>> & {
   token?: string | null;
+  password?: string | null;
 };
 
 /** Patch for the settings store; fields not given keep their current value. */
 export const patch = (change: RemoteStorageChange): { remote_storage: RemoteStorageChange } => ({
   remote_storage: change,
 });
+
+export type CapabilityState = 'unknown' | 'unreachable' | 'read_only' | 'writable';
+
+/** Probe result, or the mode alone when it has not been probed yet. */
+export function capabilityState(caps: StorageCapabilities | null | undefined): CapabilityState {
+  if (!caps) return 'unknown';
+  if (!caps.reachable) return 'unreachable';
+  return caps.writable ? 'writable' : 'read_only';
+}
+
+/** Writes are only allowed for WebDAV and a writable gateway; HTTP stays read-only. */
+export function canWrite(
+  mode: RemoteStorageMode,
+  caps: StorageCapabilities | null | undefined,
+): boolean {
+  return mode === 'webdav' && (!caps || caps.writable);
+}

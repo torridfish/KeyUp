@@ -43,6 +43,7 @@ class Store {
         const r = await api.patchSettings(p);
         if (this.pending === 1) this.s = r;
         if (r.remote_storage.token_dropped) toast(t('settings.remote.token_dropped'));
+        if (r.remote_storage.password_dropped) toast(t('settings.remote.password_dropped'));
         if (o.undo)
           toast(o.undo, 'info', { label: t('settings.undo'), run: () => void this.save(before) });
         if (p.features || p.network || p.audio?.engine || p.scenario)

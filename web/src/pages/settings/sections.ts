@@ -274,9 +274,19 @@ export const SECTIONS: Section[] = [
   {
     id: 'remote_storage',
     icon: Cloud,
-    items: ['remote_enabled', 'remote_url', 'remote_token', 'remote_cache_songs'],
+    items: [
+      'remote_enabled',
+      'remote_mode',
+      'remote_url',
+      'remote_username',
+      'remote_password',
+      'remote_token',
+      'remote_cache_songs',
+      'remote_status',
+      'remote_actions',
+    ],
     words:
-      'remote storage media cache token url 遠端儲存 遠端 远端 远程 ストレージ リモート 缓存 快取 キャッシュ',
+      'remote storage media cache token url webdav sync prefetch upload 同步 預先下載 预取 上傳 上传 書き込み プロキシ 詰釈 詮釋資料 遠端儲存 遠端 远端 远程 ストレージ リモート 缓存 快取 キャッシュ',
   },
   { id: 'api', icon: Code, member: true, items: ['f_public_api', 'tokens', 'token', 'docs'] },
   {

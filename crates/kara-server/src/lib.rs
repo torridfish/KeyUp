@@ -25,6 +25,7 @@ pub mod phone_mics;
 pub mod playlists;
 pub mod profiles;
 pub mod recording;
+pub mod remote_storage;
 pub mod rooms;
 pub mod search;
 pub mod security;
@@ -32,6 +33,7 @@ pub mod services;
 pub mod settings;
 pub mod skins;
 pub mod state;
+pub mod storage_sync;
 pub mod tls;
 pub mod tunnel;
 pub mod util;
@@ -569,7 +571,7 @@ mod tests {
         let cfg = crate::config::MediaCacheConfig {
             sources: std::collections::HashMap::from([(
                 "default".to_owned(),
-                crate::config::MediaSourceConfig { url: format!("http://{addr}"), token: None },
+                crate::config::MediaSourceConfig::http(format!("http://{addr}"), None),
             )]),
             default_source: Some("default".to_owned()),
             songs: Default::default(),

@@ -219,7 +219,7 @@ pub async fn patch_settings(
     let old = app.settings();
     let mut new: AppSettings = settings::patch(&*old, &p, &["models.overrides", "library_host"])?;
     settings::keep_pairing(&old, &mut new)?;
-    let token_dropped = settings::keep_remote_secret(&old, &mut new, &p);
+    let dropped = settings::keep_remote_secrets(&old, &mut new, &p);
     settings::validate(&mut new)?;
     // Check only when changed, so a host with swapped hardware can still change other settings.
     let picks = |s: &AppSettings| {
@@ -231,7 +231,8 @@ pub async fn patch_settings(
     }
     let r = change(&app, &auth, &old, new).await?;
     let mut out = r;
-    out.remote_storage.token_dropped = token_dropped;
+    out.remote_storage.token_dropped = dropped.token;
+    out.remote_storage.password_dropped = dropped.password;
     Ok(Json(out))
 }
 /// Applies and saves new settings. When this would let others connect to this machine, the owner's
