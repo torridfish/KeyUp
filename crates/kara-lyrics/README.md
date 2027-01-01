@@ -65,13 +65,13 @@ All test lyrics were written for this project.
 
 `data/ja.ateji.tsv` holds words whose reading in lyrics is not the one the dictionary gives
 (`surface<TAB>reading`, one pair per line). `ja::special` reads it from the binary, so rebuild
-after changing the file. Manage it with `scripts/ateji_list.py` (from the repository root):
+after changing the file. Manage it with the `ateji_list` example:
 
 ```
-python3 scripts/ateji_list.py show
-python3 scripts/ateji_list.py export /tmp/ateji.tsv
-python3 scripts/ateji_list.py import /tmp/candidates.tsv   # extra columns are ignored
-python3 scripts/ateji_list.py add 破片 かけら
+cargo run -p kara-lyrics --example ateji_list -- show
+cargo run -p kara-lyrics --example ateji_list -- export /tmp/ateji.tsv
+cargo run -p kara-lyrics --example ateji_list -- import /tmp/candidates.tsv   # extra columns are ignored
+cargo run -p kara-lyrics --example ateji_list -- add 破片 かけら
 ```
 
 `tools/build_data.py` rebuilds `data/`.
