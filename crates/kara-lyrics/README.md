@@ -61,4 +61,17 @@ All test lyrics were written for this project.
   (lindera-unidic / unidic-mecab 2.1.2) instead; the reading field of `Token::details()` is
   detected from its layout, so either dictionary works without rebuilding `ja.bin`.
 
+## Special readings
+
+`data/ja.ateji.tsv` holds words whose reading in lyrics is not the one the dictionary gives
+(`surface<TAB>reading`, one pair per line). `ja::special` reads it from the binary, so rebuild
+after changing the file. Manage it with the `ateji_list` example:
+
+```
+cargo run -p kara-lyrics --example ateji_list -- show
+cargo run -p kara-lyrics --example ateji_list -- export /tmp/ateji.tsv
+cargo run -p kara-lyrics --example ateji_list -- import /tmp/candidates.tsv   # extra columns are ignored
+cargo run -p kara-lyrics --example ateji_list -- add 破片 かけら
+```
+
 `tools/build_data.py` rebuilds `data/`.
