@@ -286,6 +286,22 @@ async fn storage_reports_the_local_bytes_of_each_song() {
             .unwrap();
         assert_eq!(stems, 400_000.0, "symlinks must not be followed");
     }
+    // Draft and staging folders without a valid song id or song.json are ignored.
+    let lib = s.dir.join("library");
+    std::fs::create_dir_all(lib.join(".drafts")).unwrap();
+    std::fs::write(lib.join(".drafts/song.json"), b"{}").unwrap();
+    std::fs::write(lib.join(".drafts/draft.flac"), vec![1u8; 1_000_000]).unwrap();
+    std::fs::create_dir_all(lib.join("staging")).unwrap();
+    std::fs::write(lib.join("staging/part.flac"), vec![2u8; 1_000_000]).unwrap();
+    let u = s.get("/storage", Some(&o)).await.1;
+    let ids: Vec<&str> =
+        u["songs"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert!(!ids.contains(&".drafts") && !ids.contains(&"staging"), "{ids:?}");
+    let stems =
+        u["categories"].as_array().unwrap().iter().find(|x| x["id"] == "stems").unwrap()["bytes"]
+            .as_f64()
+            .unwrap();
+    assert_eq!(stems, 400_000.0, "draft and staging folders must not count");
     s.stop().await;
 }
 
@@ -551,6 +567,7 @@ async fn settings_configure_remote_storage_at_runtime() {
     let before = s.get("/settings", Some(&o)).await.1;
     assert_eq!(before["remote_storage"]["enabled"], false);
     assert_eq!(before["remote_storage"]["token"], "");
+    assert_eq!(before["remote_storage"]["has_token"], false);
 
     let (st, saved) = s
         .call(
@@ -567,6 +584,7 @@ async fn settings_configure_remote_storage_at_runtime() {
         .await;
     assert_eq!(st, 200, "{saved}");
     assert_eq!(saved["remote_storage"]["token"], "");
+    assert_eq!(saved["remote_storage"]["has_token"], true);
     assert!(s.app().media_cache.enabled());
     let cfg = s.app().media_cache.config().unwrap();
     assert_eq!(cfg.cache_songs, 2);
@@ -587,8 +605,22 @@ async fn settings_configure_remote_storage_at_runtime() {
     assert_eq!(body.bytes().await.unwrap().as_ref(), b"remote-song-0-instrumental.flac");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
+    // A trailing slash or surrounding whitespace normalizes to the same URL and keeps the token.
+    let (st, saved) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"url": format!(" {url}/ ")}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["remote_storage"]["url"], url);
+    assert_eq!(saved["remote_storage"]["has_token"], true);
+    assert_eq!(s.app().settings().remote_storage.token, "secret-token");
+
     // A URL change without a new token does not carry the old token to the new host.
-    let (st, _) = s
+    let (st, saved) = s
         .call(
             Method::PATCH,
             "/settings",
@@ -597,10 +629,11 @@ async fn settings_configure_remote_storage_at_runtime() {
         )
         .await;
     assert_eq!(st, 200);
+    assert_eq!(saved["remote_storage"]["has_token"], false);
     assert!(s.app().settings().remote_storage.token.is_empty());
 
     // Saving other fields keeps the stored token, and disabling falls back to the environment.
-    let (st, _) = s
+    let (st, saved) = s
         .call(
             Method::PATCH,
             "/settings",
@@ -609,12 +642,36 @@ async fn settings_configure_remote_storage_at_runtime() {
         )
         .await;
     assert_eq!(st, 200);
+    assert_eq!(saved["remote_storage"]["has_token"], true);
     assert_eq!(s.app().settings().remote_storage.token, "again");
-    let (st, _) = s
+    let (st, saved) = s
         .call(Method::PATCH, "/settings", Some(&o), json!({"remote_storage": {"enabled": false}}))
         .await;
     assert_eq!(st, 200);
+    assert_eq!(saved["remote_storage"]["has_token"], true);
     assert_eq!(s.app().settings().remote_storage.token, "again");
     assert!(!s.app().media_cache.enabled());
+
+    // null removes the stored token even when the URL stays the same.
+    let (st, saved) = s
+        .call(Method::PATCH, "/settings", Some(&o), json!({"remote_storage": {"token": null}}))
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(saved["remote_storage"]["token"], "");
+    assert_eq!(saved["remote_storage"]["has_token"], false);
+    assert!(s.app().settings().remote_storage.token.is_empty());
+
+    // Invalid URLs with credentials, a query or a fragment are rejected.
+    for url in [
+        "https://user:password@storage.example",
+        "https://:password@storage.example",
+        "https://storage.example?x=1",
+        "https://storage.example/#top",
+    ] {
+        let (st, _) = s
+            .call(Method::PATCH, "/settings", Some(&o), json!({"remote_storage": {"url": url}}))
+            .await;
+        assert_eq!(st, 400, "{url}");
+    }
     s.stop().await;
 }

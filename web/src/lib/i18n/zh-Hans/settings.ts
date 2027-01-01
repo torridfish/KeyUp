@@ -1104,7 +1104,8 @@ export default {
   remote: {
     url_placeholder: 'https://storage.example.com',
     token_placeholder: '留空以保留已保存的令牌',
-    url_required: '请输入存储网址。',
+    token_new_placeholder: 'Bearer 令牌',
+    remove: '移除令牌',
     url_bad: '请输入 http:// 或 https:// 网址。',
     cache_songs: '{n} 首',
   },

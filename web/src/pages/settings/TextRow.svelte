@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { t } from '@/lib/i18n';
   import Button from '@/lib/ui/Button.svelte';
   import Row from './Row.svelte';
@@ -18,6 +19,7 @@
     inputmode,
     check,
     onsave,
+    children,
   }: {
     id: ItemId;
     value: string;
@@ -29,6 +31,7 @@
     inputmode?: 'url' | 'numeric' | 'text';
     check?: (v: string) => string | null;
     onsave: (v: string) => Promise<boolean> | void;
+    children?: Snippet;
   } = $props();
   let draft = $derived(value),
     error = $state<string | null>(null),
@@ -75,6 +78,7 @@
     {#if confirm && dirty}<Button variant="primary" {busy} onclick={commit}>
         {t('settings.apply')}
       </Button>{/if}
+    {@render children?.()}
   </div>
   {#if error}<small role="alert">{error}</small>{/if}
 </Row>

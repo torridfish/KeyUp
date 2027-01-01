@@ -8,9 +8,15 @@
 export type RemoteStorageSettings = { enabled: boolean, url: string, 
 /**
  * Bearer token for the remote storage. Always returned as an empty string when settings
- * are read; leave it empty when saving to keep the stored token unless the URL changes.
+ * are read; leave it empty when saving to keep the stored token unless the URL changes,
+ * or send null to remove it.
  */
 token: string, 
+/**
+ * Whether a token is stored on the server. Only sent in settings responses; changing the
+ * token is done with `token`.
+ */
+has_token: boolean, 
 /**
  * Maximum number of songs whose media files stay cached locally.
  */

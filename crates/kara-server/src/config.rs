@@ -267,6 +267,7 @@ mod tests {
             enabled: true,
             url: " https://storage.example/base/ ".into(),
             token: " secret ".into(),
+            has_token: false,
             cache_songs: 5,
         };
         let cfg = media_cache_config(&s, Some(fallback())).unwrap();
@@ -282,6 +283,9 @@ mod tests {
         let mut s = RemoteStorageSettings::default();
         assert_eq!(media_cache_config(&s, None), None);
         assert_eq!(media_cache_config(&s, Some(fallback())).unwrap().cache_songs, 3);
+        s.enabled = true;
+        assert_eq!(media_cache_config(&s, None), None);
+        s.enabled = false;
         s.url = "https://ignored.example".into();
         assert!(media_cache_config(&s, Some(fallback())).unwrap().sources.contains_key("env"));
         s.enabled = true;

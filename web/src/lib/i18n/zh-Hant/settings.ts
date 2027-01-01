@@ -1096,7 +1096,8 @@ export default {
   remote: {
     url_placeholder: 'https://storage.example.com',
     token_placeholder: '留空以保留已存的權杖',
-    url_required: '請輸入儲存網址。',
+    token_new_placeholder: 'Bearer 權杖',
+    remove: '移除權杖',
     url_bad: '請輸入 http:// 或 https:// 網址。',
     cache_songs: '{n} 首',
   },

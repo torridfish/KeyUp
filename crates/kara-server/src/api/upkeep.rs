@@ -10,7 +10,7 @@ use crate::{
     security::Auth,
     services::ToolInfo,
     state::AppState,
-    util::{clean_text, hex, new_id, now_ms, random_bytes, sha256_hex},
+    util::{clean_text, hex, is_id, new_id, now_ms, random_bytes, sha256_hex},
 };
 use axum::{
     Json,
@@ -124,6 +124,10 @@ fn size(p: &FsPath) -> u64 {
     }
     std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| size(&e.path())).sum()
 }
+/// Size of the library. Item categories and per-song sizes count only song folders whose name is
+/// a valid song id and that contain a regular `song.json`; staging and draft folders are ignored.
+/// Symlinks are not followed: symlinked song folders and files are left out of both the category
+/// totals and the per-song list.
 pub async fn storage(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Storage>> {
     auth.owner()?;
     let (data, lib) = (app.cfg.data_dir.clone(), app.library());
@@ -137,7 +141,12 @@ pub async fn storage(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         {
+            let name = d.file_name().to_string_lossy().into_owned();
             let dir = d.path();
+            let song_json = std::fs::symlink_metadata(dir.join("song.json"));
+            if !is_id(&name) || !song_json.is_ok_and(|m| m.is_file()) {
+                continue;
+            }
             let Ok(files) = std::fs::read_dir(&dir) else { continue };
             let mut song_bytes = 0;
             for f in files.flatten() {
@@ -151,10 +160,7 @@ pub async fn storage(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<
                 } += bytes;
                 song_bytes += bytes;
             }
-            songs.push(SongUsage {
-                id: d.file_name().to_string_lossy().into_owned(),
-                bytes: song_bytes as f64,
-            });
+            songs.push(SongUsage { id: name, bytes: song_bytes as f64 });
         }
         songs.sort_by(|a, b| b.bytes.total_cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
         let d = |n: &str| size(&data.join(n));

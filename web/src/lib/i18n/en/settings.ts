@@ -1353,7 +1353,8 @@ export default {
   remote: {
     url_placeholder: 'https://storage.example.com',
     token_placeholder: 'Leave blank to keep the stored token',
-    url_required: 'Enter a storage URL.',
+    token_new_placeholder: 'Bearer token',
+    remove: 'Remove token',
     url_bad: 'Enter an http:// or https:// URL.',
     cache_songs: '{n} {n|song|songs}',
   },

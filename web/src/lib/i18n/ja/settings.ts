@@ -1322,7 +1322,8 @@ export default {
   remote: {
     url_placeholder: 'https://storage.example.com',
     token_placeholder: '空欄で保存済みのトークンを維持',
-    url_required: 'ストレージのURLを入力してください。',
+    token_new_placeholder: 'ベアラートークン',
+    remove: 'トークンを削除',
     url_bad: 'http:// または https:// のURLを入力してください。',
     cache_songs: '{n}曲',
   },
