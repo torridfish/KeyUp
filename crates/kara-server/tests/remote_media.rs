@@ -537,16 +537,11 @@ async fn native_audio_stops_and_discards_old_song_while_next_downloads() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        audio.last_transport().is_some_and(|t| t.playing),
-        "song-0 is not playing"
-    );
+    assert!(audio.last_transport().is_some_and(|t| t.playing), "song-0 is not playing");
 
     w.send(json!({"type": "skip"})).await;
-    w.room("song-1 ready", |r| {
-        r["current"]["song"]["id"] == "song-1" && r["phase"] == "ready"
-    })
-    .await;
+    w.room("song-1 ready", |r| r["current"]["song"]["id"] == "song-1" && r["phase"] == "ready")
+        .await;
     for _ in 0..200 {
         if hits.load(SeqCst) >= 1 {
             break;
@@ -566,10 +561,10 @@ async fn native_audio_stops_and_discards_old_song_while_next_downloads() {
     );
     assert!(!audio.has("load song-1"));
 
-    // Play during the download must be held until load, not start the song partway in.
+    // Play during the download enters the singing screen but holds the clock at the start.
     w.send(json!({"type": "play"})).await;
     let r = w
-        .room("play pressed", |r| r["phase"] == "singing" && r["transport"]["playing"] == true)
+        .room("play pressed", |r| r["phase"] == "singing" && r["transport"]["playing"] == false)
         .await;
     let at_press = r["transport"]["position_ms"].as_f64().unwrap();
     assert!(at_press.abs() < 1000.0, "playback started partway in: {at_press}");
@@ -629,10 +624,294 @@ async fn native_audio_stops_and_discards_old_song_while_next_downloads() {
     let saved = s
         .app()
         .db
-        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM performances WHERE song_id='song-1'", [], |r| r.get::<_, i64>(0))?))
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM performances WHERE song_id='song-1'", [], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        })
         .await
         .unwrap();
     assert_eq!(saved, 0, "the old song's end was saved as song-1's result");
+    s.stop().await;
+}
+
+/// Pausing while the current song is still downloading must hold the starting position, not store
+/// the download time in `position_ms`, and the song must stay paused after it loads.
+#[tokio::test]
+async fn native_audio_pause_during_download_keeps_start_position() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let instrumental = std::fs::read(lib.join("song-0/instrumental.flac")).unwrap();
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            let instrumental = instrumental.clone();
+            async move {
+                if name == "instrumental.flac" {
+                    h.fetch_add(1, SeqCst);
+                    let _ = wait.wait_for(|v| *v).await;
+                    return (StatusCode::OK, instrumental).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let audio = LogAudio::new();
+    let s = start(Opts {
+        dir: Some(dir),
+        native: true,
+        audio: Some(audio.clone()),
+        patch: json!({"party": {"autoplay": false}}),
+        ..Default::default()
+    })
+    .await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+
+    let mut w = s.ws(json!({"kind": "stage", "token": o})).await;
+    w.send(Ws::enqueue("song-0")).await;
+    w.room("queued", |r| r["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    w.send(json!({"type": "play"})).await;
+    for _ in 0..200 {
+        if hits.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hits.load(SeqCst) >= 1, "the instrumental download did not start");
+    // If the clock were running, this would be stored in position_ms when pausing.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    w.send(json!({"type": "pause"})).await;
+    for _ in 0..100 {
+        if s.get("/rooms/local", None).await.1["transport"]["playing"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = s.get("/rooms/local", None).await.1;
+    assert_eq!(r["transport"]["playing"], false, "{r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 500.0,
+        "pause stored download time: {r}"
+    );
+
+    let _ = release.send(true);
+    assert!(
+        audio.wait_for("load song-0", Duration::from_secs(3)).await,
+        "song-0 did not load: {:?}",
+        audio.log.lock().unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = s.get("/rooms/local", None).await.1;
+    assert_eq!(r["transport"]["playing"], false, "paused song resumed by itself: {r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 500.0,
+        "the song resumed partway in after a pause during download: {r}"
+    );
+
+    // Pressing play after loading starts from the beginning.
+    w.send(json!({"type": "play"})).await;
+    let mut r = s.get("/rooms/local", None).await.1;
+    for _ in 0..100 {
+        r = s.get("/rooms/local", None).await.1;
+        if r["transport"]["playing"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r["transport"]["playing"], true, "{r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 1000.0,
+        "playback resumed partway in: {r}"
+    );
+    s.stop().await;
+}
+
+/// Changing the rate during a download must not freeze the elapsed download time into the
+/// starting position.
+#[tokio::test]
+async fn native_audio_rate_change_during_download_keeps_start_position() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let instrumental = std::fs::read(lib.join("song-0/instrumental.flac")).unwrap();
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            let instrumental = instrumental.clone();
+            async move {
+                if name == "instrumental.flac" {
+                    h.fetch_add(1, SeqCst);
+                    let _ = wait.wait_for(|v| *v).await;
+                    return (StatusCode::OK, instrumental).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let audio = LogAudio::new();
+    let s = start(Opts {
+        dir: Some(dir),
+        native: true,
+        audio: Some(audio.clone()),
+        patch: json!({"party": {"autoplay": false}}),
+        ..Default::default()
+    })
+    .await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+
+    let mut w = s.ws(json!({"kind": "stage", "token": o})).await;
+    w.send(Ws::enqueue("song-0")).await;
+    w.room("queued", |r| r["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    w.send(json!({"type": "play"})).await;
+    for _ in 0..200 {
+        if hits.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hits.load(SeqCst) >= 1, "the instrumental download did not start");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    w.send(json!({"type": "set_rate", "rate": 1.5})).await;
+    for _ in 0..100 {
+        if s.get("/rooms/local", None).await.1["transport"]["rate"] == 1.5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = s.get("/rooms/local", None).await.1;
+    assert_eq!(r["transport"]["rate"], 1.5, "{r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 500.0,
+        "rate change stored download time: {r}"
+    );
+
+    let _ = release.send(true);
+    assert!(
+        audio.wait_for("load song-0", Duration::from_secs(3)).await,
+        "song-0 did not load: {:?}",
+        audio.log.lock().unwrap()
+    );
+    let mut r = s.get("/rooms/local", None).await.1;
+    for _ in 0..100 {
+        r = s.get("/rooms/local", None).await.1;
+        if r["transport"]["playing"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r["transport"]["playing"], true, "{r}");
+    assert_eq!(r["transport"]["rate"], 1.5, "{r}");
+    assert!(
+        r["transport"]["position_ms"].as_f64().unwrap().abs() < 1000.0,
+        "song started partway in after a rate change during download: {r}"
+    );
+    s.stop().await;
+}
+
+/// Skipping while the current song is still downloading must advance without counting as a sung
+/// performance, even after more time than the sung threshold has passed.
+#[tokio::test]
+async fn native_audio_skip_during_download_does_not_count_as_sung() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    // Make the first line start immediately so the old running clock passed the sung threshold.
+    let chart_path = lib.join("song-0/chart.json");
+    let mut chart: Value = serde_json::from_slice(&std::fs::read(&chart_path).unwrap()).unwrap();
+    chart["lines"][0]["start_ms"] = json!(0);
+    std::fs::write(&chart_path, serde_json::to_vec(&chart).unwrap()).unwrap();
+
+    let instrumental = std::fs::read(lib.join("song-0/instrumental.flac")).unwrap();
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            let instrumental = instrumental.clone();
+            async move {
+                if id == "song-0" && name == "instrumental.flac" {
+                    h.fetch_add(1, SeqCst);
+                    let _ = wait.wait_for(|v| *v).await;
+                    return (StatusCode::OK, instrumental).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let audio = LogAudio::new();
+    let s = start(Opts {
+        dir: Some(dir),
+        native: true,
+        audio: Some(audio.clone()),
+        patch: json!({"party": {"autoplay": true, "start_countdown_s": 0}}),
+        ..Default::default()
+    })
+    .await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+
+    let mut w = s.ws(json!({"kind": "stage", "token": o})).await;
+    w.send(Ws::enqueue("song-0")).await;
+    w.room("first current", |r| r["current"]["song"]["id"] == "song-0").await;
+    w.send(Ws::enqueue("song-1")).await;
+    w.room("second queued", |r| r["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    w.send(json!({"type": "play"})).await;
+    for _ in 0..200 {
+        if hits.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hits.load(SeqCst) >= 1, "the instrumental download did not start");
+    // Long enough for the old clock to pass first line + SUNG_MS.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    w.send(json!({"type": "skip"})).await;
+    let mut r = s.get("/rooms/local", None).await.1;
+    for _ in 0..100 {
+        r = s.get("/rooms/local", None).await.1;
+        if r["current"]["song"]["id"] == "song-1" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r["current"]["song"]["id"], "song-1", "skip did not advance during download: {r}");
+    assert_eq!(r["phase"], "ready", "{r}");
+    assert_eq!(r["history"][0]["item"]["song"]["id"], "song-0", "{r}");
+    assert_eq!(r["history"][0]["skipped"], true, "skip during download counted as sung: {r}");
+    let saved = s
+        .app()
+        .db
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM performances WHERE song_id='song-0'", [], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved, 0, "a skipped download was saved as a sung performance");
+    let _ = release.send(true);
     s.stop().await;
 }
 
@@ -653,11 +932,8 @@ async fn native_audio_load_does_not_wait_for_stalled_optional_pitch() {
             async move {
                 if name == "f0.json" {
                     h.fetch_add(1, SeqCst);
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(30),
-                        wait.wait_for(|v| *v),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(30), wait.wait_for(|v| *v)).await;
                     return (StatusCode::NOT_FOUND, "stalled").into_response();
                 }
                 (StatusCode::NOT_FOUND, "missing").into_response()

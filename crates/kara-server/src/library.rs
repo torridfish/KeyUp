@@ -216,13 +216,19 @@ pub fn list(c: &Connection, q: &SongQuery, me: Option<&str>) -> ApiResult<Page<S
 
 /// Marker file in the library folder. When an external drive is disconnected, an empty folder
 /// appears at the same location; this file tells them apart.
-const MARKER: &str = ".kara-library";
+pub(crate) const MARKER: &str = ".kara-library";
 const LIBRARY_ID: &str = "library_id";
 fn marker(library: &Path) -> Option<String> {
     std::fs::read_to_string(library.join(MARKER))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| is_id(s))
+}
+/// Whether the library folder is present and marked as ours. Maintenance must skip work that
+/// reads or rewrites library metadata when an external drive is disconnected and only an empty
+/// mount point remains.
+pub fn available(library: &Path) -> bool {
+    library.is_dir() && marker(library).is_some()
 }
 /// Delete a song package. Rename first, then delete: it disappears from the library at once even
 /// while its files are still streaming.

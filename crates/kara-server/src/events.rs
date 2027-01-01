@@ -439,6 +439,7 @@ pub async fn native_audio(app: AppState) {
                 begin = None;
                 if !app.native_active() {
                     cancel_load(&mut pending, &mut load_stamp);
+                    room.lock().abort_load(now_ms());
                     if loaded.take().is_some() { app.services.audio.stop(); }
                     sent = None;
                     continue;
@@ -447,6 +448,7 @@ pub async fn native_audio(app: AppState) {
                 if now_mics != mics { update_mics(&*app.services.audio, &mics, &now_mics); mics = now_mics; }
                 let Some(item) = current.filter(|_| phase != RoomPhase::Result) else {
                     cancel_load(&mut pending, &mut load_stamp);
+                    room.lock().abort_load(now_ms());
                     if loaded.take().is_some() { app.services.audio.stop(); }
                     sent = None;
                     continue;
@@ -469,6 +471,7 @@ pub async fn native_audio(app: AppState) {
                     take.clear();
                     (slots, plan) = (item.singers.clone(), divided);
                     song = Some(item.song.clone());
+                    room.lock().begin_load(&item.id, now_ms());
                     start_load(&app, &load_tx, &mut pending, &mut load_stamp, &item, true);
                     continue;
                 }
@@ -524,19 +527,9 @@ pub async fn native_audio(app: AppState) {
                         failed = Some(msg.id);
                         room.lock().broadcast(&ServerMessage::Error { error: e }, false, None);
                     } else {
-                        // Hold the transport until the load finishes: the room clock may have
-                        // started while the download was in progress, so start the song from
-                        // where it was meant to start now instead of partway in.
-                        let now = now_ms();
-                        let mut g = room.lock();
-                        if g.room.phase == RoomPhase::Singing
-                            && g.room.transport.playing
-                            && g.room.current.as_ref().is_some_and(|c| c.id == msg.id)
-                        {
-                            g.room.transport.at = now;
-                            g.changed();
-                        }
-                        drop(g);
+                        // Release the loading state; start the held clock from the beginning if
+                        // playback was requested while the download was in progress.
+                        room.lock().finish_load(&msg.id, now_ms());
                         room.poke.notify_one();
                     }
                 } else {

@@ -135,6 +135,7 @@ struct Inner {
 struct Hooks {
     before_evict_delete: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     before_install: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    hard_link: Option<Arc<dyn Fn(&Path, &Path) -> std::io::Result<()> + Send + Sync>>,
 }
 #[derive(Clone)]
 pub struct MediaCache {
@@ -212,7 +213,7 @@ impl MediaCache {
     /// Evict cached songs above the current `cache_songs` limit. Call after a configuration change
     /// lowers the limit and from the hourly maintenance task.
     pub async fn enforce_limit(&self, library_path: &Path) {
-        if !self.enabled() {
+        if !self.enabled() || !library::available(library_path) {
             return;
         }
         self.inner.sync_index(library_path).await;
@@ -561,7 +562,17 @@ impl Inner {
         }
         // Install without replacing a file that the pipeline or a reimport created locally while
         // the download was running. `hard_link` is atomic and fails when the target exists.
-        match tokio::fs::hard_link(&tmp, &target).await {
+        #[cfg(test)]
+        let linked = {
+            let hook = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).hard_link.clone();
+            match hook {
+                Some(f) => f(&tmp, &target),
+                None => tokio::fs::hard_link(&tmp, &target).await,
+            }
+        };
+        #[cfg(not(test))]
+        let linked = tokio::fs::hard_link(&tmp, &target).await;
+        match linked {
             Ok(()) => {
                 if tokio::fs::remove_file(&tmp).await.is_ok() {
                     part.disarm();
@@ -571,7 +582,19 @@ impl Inner {
                 // Keep the local file; dropping `part` removes the temporary copy.
                 return Ok(());
             }
-            Err(e) => return Err(AppError::internal(e)),
+            Err(_) => {
+                // Some filesystems (exFAT, FAT, some network mounts) do not support hard links.
+                // Copy to a new file instead; `create_new` still refuses to replace a local file.
+                match copy_to_new(&tmp, &target).await {
+                    Ok(true) => {
+                        if tokio::fs::remove_file(&tmp).await.is_ok() {
+                            part.disarm();
+                        }
+                    }
+                    Ok(false) => return Ok(()),
+                    Err(e) => return Err(AppError::internal(e)),
+                }
+            }
         }
         if !is_cached_asset(&name) {
             return Ok(());
@@ -804,6 +827,31 @@ impl Inner {
     }
 }
 
+/// Copy `tmp` to `target` without replacing an existing file. Returns false when the target already
+/// exists (a local file created during the download). If the copy fails, the partial target is
+/// removed before the error is returned.
+async fn copy_to_new(tmp: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut src = tokio::fs::File::open(tmp).await?;
+    let mut dst =
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(target).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e),
+        };
+    let copied = async {
+        tokio::io::copy(&mut src, &mut dst).await?;
+        dst.sync_all().await?;
+        Ok::<_, std::io::Error>(())
+    }
+    .await;
+    if let Err(e) = copied {
+        drop(dst);
+        let _ = tokio::fs::remove_file(target).await;
+        return Err(e);
+    }
+    Ok(true)
+}
+
 fn size_error(metadata: bool) -> AppError {
     AppError::new(
         ErrorCode::SourceUnavailable,
@@ -958,6 +1006,8 @@ mod tests {
     }
     fn library() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kara-media-{}", crate::util::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(crate::library::MARKER), crate::util::new_id()).unwrap();
         for id in ["song-0", "song-1", "song-2"] {
             let d = dir.join(&id);
             fs::create_dir_all(&d).unwrap();
@@ -1328,6 +1378,46 @@ mod tests {
         fs::remove_dir_all(lib).unwrap();
     }
 
+    #[tokio::test]
+    async fn enforcement_skips_a_missing_library_or_marker() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source.clone(), 2));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        let index_before = fs::read(lib.join(INDEX_FILE)).unwrap();
+        // The drive is disconnected or its marker is missing: do not treat the index as empty or
+        // evict files that are only temporarily unreachable.
+        fs::remove_file(lib.join(crate::library::MARKER)).unwrap();
+        cache.set_config(config(source.clone(), 1));
+        cache.enforce_limit(&lib).await;
+        for id in ["song-0", "song-1", "song-2"] {
+            assert!(lib.join(id).join("instrumental.flac").exists(), "{id} was lost");
+        }
+        assert_eq!(cached(&cache, &lib).len(), 3);
+        assert_eq!(fs::read(lib.join(INDEX_FILE)).unwrap(), index_before);
+
+        // A missing library folder must also leave a fresh cache's index unloaded, not empty.
+        let missing = lib.join("not-mounted");
+        let fresh = MediaCache::new(config(source.clone(), 1));
+        fresh.enforce_limit(&missing).await;
+        assert!(!missing.exists());
+        assert!(
+            fresh.inner.state.lock().unwrap().libraries.get(&missing).is_none_or(|l| !l.loaded)
+        );
+
+        // Once the drive and marker are back, enforcement works again.
+        fs::write(lib.join(crate::library::MARKER), crate::util::new_id()).unwrap();
+        cache.enforce_limit(&lib).await;
+        assert_eq!(cached(&cache, &lib).len(), 1);
+        assert!(lib.join("song-2/instrumental.flac").exists());
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        fs::remove_dir_all(lib).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_delete_keeps_index_entry() {
@@ -1574,6 +1664,41 @@ mod tests {
         assert!(no_part_files(&lib.join("song-0")));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         cache.inner.hooks.lock().unwrap().before_install = None;
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn installs_with_a_copy_when_hard_links_are_unavailable() {
+        let (source, hits) = remote().await;
+        let lib = library();
+        let cache = Arc::new(MediaCache::new(config(source, 2)));
+        cache.inner.hooks.lock().unwrap().hard_link = Some(Arc::new(|_, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no hard links"))
+        }));
+        let p = cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"song-0/instrumental.flac");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(no_part_files(&lib.join("song-0")));
+        assert!(cached(&cache, &lib).contains_key("song-0"));
+
+        // The copy fallback must still refuse to replace a local file created while downloading.
+        let written = Arc::new(Mutex::new(false));
+        {
+            let w = written.clone();
+            cache.inner.hooks.lock().unwrap().before_install =
+                Some(Arc::new(move |target: &Path| {
+                    if target.file_name().and_then(|n| n.to_str()) == Some("slow.flac") {
+                        fs::write(target, b"local-while-downloading").unwrap();
+                        *w.lock().unwrap() = true;
+                    }
+                }));
+        }
+        let p = cache.ensure(&lib, "song-0", "slow.flac").await.unwrap();
+        assert!(*written.lock().unwrap());
+        assert_eq!(fs::read(&p).unwrap(), b"local-while-downloading");
+        assert!(no_part_files(&lib.join("song-0")));
+        cache.inner.hooks.lock().unwrap().before_install = None;
+        cache.inner.hooks.lock().unwrap().hard_link = None;
         fs::remove_dir_all(lib).unwrap();
     }
 }

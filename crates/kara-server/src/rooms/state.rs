@@ -346,6 +346,11 @@ pub struct RoomInner {
     whole: bool,
     /// The engine failed to load it, so there will be no score.
     broken: bool,
+    /// The current song's media is still being loaded into the native engine. While set, the room
+    /// clock is held at its starting position and does not advance.
+    load_pending: Option<Id>,
+    /// Playback was requested while loading; start the clock once the load completes.
+    load_resume: bool,
     /// A song for which play now was pressed: it starts once the previous song's score has been
     /// viewed, without a countdown.
     rush: Option<Id>,
@@ -491,6 +496,8 @@ impl RoomInner {
             cut: false,
             whole: false,
             broken: false,
+            load_pending: None,
+            load_resume: false,
             rush: None,
             blocked: vec![],
             origins: HashMap::new(),
@@ -1008,6 +1015,7 @@ impl RoomInner {
                 let p = self.position(now);
                 self.anchor(p, now);
                 self.room.transport.playing = false;
+                self.load_resume = false;
                 self.command_at = now;
                 self.stop_collecting();
                 self.transport_changed(None);
@@ -1048,8 +1056,78 @@ impl RoomInner {
     }
 
     // ---- Clock ----
+    /// Whether the current song is still loading into the native engine. The clock stays frozen at
+    /// its starting position until the load finishes.
+    fn loading(&self) -> bool {
+        self.load_pending.as_ref().is_some_and(|id| {
+            self.room.phase != RoomPhase::Result
+                && self.room.current.as_ref().is_some_and(|c| &c.id == id)
+        })
+    }
+    /// The native engine started loading the current song. Freeze the clock at the position it
+    /// should start from; remember whether playback was already requested.
+    pub fn begin_load(&mut self, item: &str, now: f64) {
+        if self.room.phase == RoomPhase::Result
+            || self.room.current.as_ref().is_none_or(|c| c.id != item)
+        {
+            return;
+        }
+        let p = self.position(now);
+        if self.load_pending.as_deref() != Some(item) {
+            self.load_resume = false;
+        }
+        self.load_pending = Some(item.to_owned());
+        if self.room.phase == RoomPhase::Singing {
+            if self.room.transport.playing {
+                self.load_resume = true;
+            }
+            self.anchor(p, now);
+            self.room.transport.playing = false;
+            self.transport_changed(None);
+        }
+    }
+    /// The native engine finished loading the current song. Release the frozen clock and start it
+    /// from the held position if playback was requested.
+    pub fn finish_load(&mut self, item: &str, now: f64) {
+        if self.load_pending.as_deref() != Some(item) {
+            return;
+        }
+        self.load_pending = None;
+        let resume = std::mem::take(&mut self.load_resume);
+        if self.room.current.as_ref().is_none_or(|c| c.id != item) {
+            return;
+        }
+        if self.room.phase == RoomPhase::Singing {
+            self.room.transport.at = now;
+            if resume {
+                self.room.transport.playing = true;
+                self.command_at = now;
+            }
+            self.transport_changed(None);
+        }
+    }
+    /// Abandon a pending load, for example because the native engine was turned off. The clock is
+    /// released without advancing by the time spent loading.
+    pub fn abort_load(&mut self, now: f64) {
+        if self.load_pending.take().is_none() {
+            return;
+        }
+        let resume = std::mem::take(&mut self.load_resume);
+        if self.room.phase == RoomPhase::Singing {
+            self.room.transport.at = now;
+            if resume {
+                self.room.transport.playing = true;
+                self.command_at = now;
+            }
+            self.transport_changed(None);
+        }
+    }
     pub fn position(&self, now: f64) -> f64 {
-        self.room.transport.position_at(now)
+        if self.loading() {
+            self.room.transport.position_ms
+        } else {
+            self.room.transport.position_at(now)
+        }
     }
     fn anchor(&mut self, position: f64, now: f64) {
         let max = self.room.current.as_ref().map_or(0.0, |c| c.song.duration_ms as f64) + 30_000.0;
@@ -1144,6 +1222,8 @@ impl RoomInner {
         self.finished.clear();
         self.timer = None;
         self.hold = false;
+        self.load_pending = None;
+        self.load_resume = false;
         (self.cut, self.broken) = (false, false);
         let rush = self.rush.take();
         let t = &mut self.room.transport;
@@ -1346,6 +1426,7 @@ impl RoomInner {
         }
     }
     fn start(&mut self, now: f64) {
+        let loading = self.loading();
         self.room.phase = RoomPhase::Singing;
         self.timer = None;
         self.hold = false;
@@ -1364,7 +1445,13 @@ impl RoomInner {
         if self.room.transport.position_ms <= 0.0 {
             self.room.transport.position_ms = -self.lead();
         }
-        self.room.transport.playing = true;
+        if loading {
+            // Do not let the download count as playing time; start when the engine is ready.
+            self.load_resume = true;
+            self.room.transport.playing = false;
+        } else {
+            self.room.transport.playing = true;
+        }
         self.room.transport.at = now;
         self.command_at = now;
         self.room.starts_at = None;
@@ -1381,6 +1468,9 @@ impl RoomInner {
             .as_ref()
             .filter(|_| self.room.phase == RoomPhase::Singing && !self.cut && !self.broken)
         else {
+            return false;
+        };
+        if self.loading() {
             return false;
         };
         let (first, last) = self
@@ -1410,6 +1500,8 @@ impl RoomInner {
     /// The performance has ended. With no score, move straight to the next song.
     fn finish(&mut self, ctx: &Ctx, fx: &mut Vec<Effect>) {
         let Some(cur) = &self.room.current else { return };
+        self.load_pending = None;
+        self.load_resume = false;
         self.sung = !self.cut || self.whole;
         fx.push(Effect::Played { song: cur.song.id.clone(), whole: self.sung });
         let p = self.position(ctx.now);
@@ -1980,6 +2072,11 @@ impl RoomInner {
                     }
                     RoomPhase::Ready => self.start(now),
                     RoomPhase::Singing => {
+                        if self.loading() {
+                            self.need_control(id, ctx)?;
+                            self.load_resume = true;
+                            return Ok(());
+                        }
                         if self.room.transport.playing {
                             return Ok(());
                         }
@@ -2912,7 +3009,7 @@ impl RoomInner {
         playing: bool,
         now: f64,
     ) {
-        if self.room.phase != RoomPhase::Singing || !position_ms.is_finite() {
+        if self.room.phase != RoomPhase::Singing || !position_ms.is_finite() || self.loading() {
             return;
         }
         // No sound yet; the engine is waiting at the start.
@@ -2950,6 +3047,10 @@ impl RoomInner {
     /// This song failed to load: stop in place for someone to handle it, without auto-starting or
     /// auto-skipping, so the whole queue is not run through. Pressing play tries again.
     pub fn hold_for_load(&mut self, item: &str, now: f64) {
+        if self.load_pending.as_deref() == Some(item) {
+            self.load_pending = None;
+            self.load_resume = false;
+        }
         if self.room.current.as_ref().is_none_or(|c| c.id != item) {
             return;
         }
@@ -3233,6 +3334,7 @@ impl RoomInner {
                 // Safeguard: move on even if the stage never reports the end.
                 if self.room.phase == RoomPhase::Singing
                     && self.room.transport.playing
+                    && !self.loading()
                     && self.room.transport.loop_ms.is_none()
                     && let Some(c) = &self.room.current
                 {
