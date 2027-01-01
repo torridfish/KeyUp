@@ -41,6 +41,7 @@ export default {
     party: '派对规则',
     users: '用户',
     library: '曲库',
+    remote_storage: '远程存储',
     api: 'API',
     about: '关于',
   },
@@ -57,6 +58,7 @@ export default {
     party: '点歌顺序、每人上限，以及谁可以切歌和插播。',
     users: '账号、权限和 PIN。',
     library: '歌曲存放位置、用量，以及备份。',
+    remote_storage: '从远程存储获取缺少的歌曲媒体文件。',
     api: '让其他程序控制这套系统。',
     about: '版本和许可。',
   },
@@ -326,6 +328,22 @@ export default {
       h: '有更改时每天备份一次，保留最近 7 份。还原之前也会先保留当前的状态。',
     },
     limit: { l: '用量上限', h: '达到上限后停止导入新歌曲。' },
+    remote_enabled: {
+      l: '启用远程存储',
+      h: '从设置的远程存储获取缺少的媒体。关闭或没有填写网址时，会改用服务器环境变量的存储设置。',
+    },
+    remote_url: {
+      l: '存储网址',
+      h: '远程存储的地址，文件会从 <url>/<歌曲 ID>/<文件> 获取。',
+    },
+    remote_token: {
+      l: '访问令牌',
+      h: '请求时发送的 Bearer 令牌。令牌只保存在服务器上，之后不会再显示；留空会保留已保存的令牌。',
+    },
+    remote_cache_songs: {
+      l: '本机保留歌曲数',
+      h: '最多几首歌曲的下载媒体留在这台电脑，最久没用的会先移除。',
+    },
     docs: { l: 'API 文档', h: '列出所有可用的操作，可以直接在页面上测试。' },
     tokens: { l: 'API 令牌', h: '让其他程序以你的账号操作。不能用来更改设置或管理账号。' },
     token: { l: '使用方式', h: '每次请求都要带上令牌。' },
@@ -1082,6 +1100,13 @@ export default {
     path_done: '曲库位置已更改',
     biggest: '占用最多的歌曲',
     failed: '无法计算用量：{e}',
+  },
+  remote: {
+    url_placeholder: 'https://storage.example.com',
+    token_placeholder: '留空以保留已保存的令牌',
+    url_required: '请输入存储网址。',
+    url_bad: '请输入 http:// 或 https:// 网址。',
+    cache_songs: '{n} 首',
   },
   backup: {
     title: '备份与还原',

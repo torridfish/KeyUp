@@ -100,6 +100,7 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
     skin: { id: null, off: [] },
     library_path: 'D:\\Karaoke\\library',
     locale: 'zh-Hant',
+    remote_storage: { enabled: false, url: '', token: '', cache_songs: 3 },
     backgrounds: { enabled: true, when: 'no_artwork', seconds: 20, shuffle: true },
     difficulty: 'normal',
     ui: DEFAULT_PREFS,

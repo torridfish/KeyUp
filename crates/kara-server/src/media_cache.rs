@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::io::AsyncWriteExt;
@@ -60,7 +60,7 @@ impl Drop for Part {
 }
 
 struct Inner {
-    cfg: Option<MediaCacheConfig>,
+    cfg: RwLock<Option<MediaCacheConfig>>,
     client: reqwest::Client,
     state: Mutex<State>,
     /// One download at a time for each `<song>/<file>`.
@@ -100,16 +100,9 @@ impl MediaCache {
             .read_timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let cfg = cfg.map(|mut c| {
-            for source in c.sources.values_mut() {
-                source.url = source.url.trim().trim_end_matches('/').to_owned();
-            }
-            c.cache_songs = c.cache_songs.max(1);
-            c
-        });
         Self {
             inner: Arc::new(Inner {
-                cfg,
+                cfg: RwLock::new(normalize_config(cfg)),
                 client,
                 state: Mutex::new(State::default()),
                 locks: Mutex::new(HashMap::new()),
@@ -118,8 +111,16 @@ impl MediaCache {
             }),
         }
     }
+    /// Replace the remote storage configuration at runtime. `None` disables fetching.
+    pub fn set_config(&self, cfg: Option<MediaCacheConfig>) {
+        *self.inner.cfg.write().unwrap_or_else(|e| e.into_inner()) = normalize_config(cfg);
+    }
+    /// The current configuration, with URLs normalized; `None` when disabled.
+    pub fn config(&self) -> Option<MediaCacheConfig> {
+        self.inner.config()
+    }
     pub fn enabled(&self) -> bool {
-        self.inner.cfg.is_some()
+        self.inner.enabled()
     }
     /// Record that a song was used, so it is not the first one evicted.
     pub fn touch(&self, id: &str) {
@@ -127,7 +128,7 @@ impl MediaCache {
     }
     /// Keep a song's media until the returned value is dropped.
     pub fn hold(&self, id: &str) -> MediaCacheHold {
-        if self.inner.cfg.is_some() {
+        if self.inner.enabled() {
             let mut g = self.inner.holds.lock().unwrap_or_else(|e| e.into_inner());
             *g.entry(id.to_owned()).or_insert(0) += 1;
         }
@@ -199,8 +200,14 @@ impl MediaCache {
     }
 }
 impl Inner {
+    fn enabled(&self) -> bool {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    fn config(&self) -> Option<MediaCacheConfig> {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
     fn touch(&self, id: &str) {
-        if self.cfg.is_none() {
+        if !self.enabled() {
             return;
         }
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,9 +264,9 @@ impl Inner {
             }
             return Ok(path);
         }
-        if this.cfg.is_none() {
+        let Some(cfg) = this.config() else {
             return Ok(path);
-        }
+        };
         if !dir.is_dir() {
             return Err(AppError::not_found("file"));
         }
@@ -311,8 +318,7 @@ impl Inner {
             .map_err(AppError::internal)??;
             Some(found.ok_or_else(|| AppError::not_found("file"))?)
         };
-        let cfg = this.cfg.as_ref().expect("checked above");
-        let source = source_for(cfg, id, name).cloned();
+        let source = source_for(&cfg, id, name).cloned();
         let Some(source) = source else {
             if metadata {
                 return Ok(path);
@@ -449,7 +455,7 @@ impl Inner {
     /// Metadata files, local-only songs, recent songs, held songs and the song being fetched are
     /// never removed.
     async fn evict(&self, library_path: &Path, keep: &str) {
-        let Some(cfg) = &self.cfg else { return };
+        let Some(cfg) = self.config() else { return };
         let _one = self.evicting.lock().await;
         let now = crate::util::now_ms();
         let holds: HashSet<String> = {
@@ -558,6 +564,15 @@ impl Inner {
     }
 }
 
+fn normalize_config(cfg: Option<MediaCacheConfig>) -> Option<MediaCacheConfig> {
+    cfg.map(|mut c| {
+        for source in c.sources.values_mut() {
+            source.url = source.url.trim().trim_end_matches('/').to_owned();
+        }
+        c.cache_songs = c.cache_songs.max(1);
+        c
+    })
+}
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
@@ -855,6 +870,35 @@ mod tests {
         cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
         assert!(!lib.join("song-0/instrumental.flac").exists());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replaces_config_at_runtime() {
+        let (a, a_hits) = remote().await;
+        let (b, b_hits) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(a.clone(), 2));
+        assert!(cache.enabled());
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+
+        cache.set_config(config(format!("{b}/"), 5));
+        assert!(cache.enabled());
+        assert_eq!(cache.config().unwrap().cache_songs, 5);
+        assert_eq!(cache.config().unwrap().sources["default"].url, b);
+        fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+
+        cache.set_config(None);
+        assert!(!cache.enabled());
+        assert!(cache.config().is_none());
+        fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+        cache.ensure(&lib, "song-0", "instrumental.flac").await.unwrap();
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
         fs::remove_dir_all(lib).unwrap();
     }
 }

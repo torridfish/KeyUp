@@ -219,6 +219,7 @@ pub async fn patch_settings(
     let old = app.settings();
     let mut new: AppSettings = settings::patch(&*old, &p, &["models.overrides", "library_host"])?;
     settings::keep_pairing(&old, &mut new)?;
+    settings::keep_remote_secret(&old, &mut new, &p);
     settings::validate(&mut new)?;
     // Check only when changed, so a host with swapped hardware can still change other settings.
     let picks = |s: &AppSettings| {

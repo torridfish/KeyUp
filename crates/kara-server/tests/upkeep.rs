@@ -517,3 +517,104 @@ async fn open_pages_hear_that_shared_settings_changed() {
     assert!(heard(&mut here, 2500).await.is_empty());
     s.stop().await;
 }
+
+/// Remote storage configured from the settings page takes effect without restarting the server,
+/// keeps its token out of GET /settings, and falls back to the environment configuration when
+/// disabled.
+#[tokio::test]
+async fn settings_configure_remote_storage_at_runtime() {
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    assert!(!s.app().media_cache.enabled());
+
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let app = axum::Router::new().route(
+        "/{id}/{name}",
+        axum::routing::get(
+            move |axum::extract::Path((id, name)): axum::extract::Path<(String, String)>| {
+                let h = h.clone();
+                async move {
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (axum::http::StatusCode::OK, format!("remote-{id}-{name}"))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}");
+
+    let before = s.get("/settings", Some(&o)).await.1;
+    assert_eq!(before["remote_storage"]["enabled"], false);
+    assert_eq!(before["remote_storage"]["token"], "");
+
+    let (st, saved) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {
+                "enabled": true,
+                "url": url,
+                "token": "secret-token",
+                "cache_songs": 2
+            }}),
+        )
+        .await;
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["remote_storage"]["token"], "");
+    assert!(s.app().media_cache.enabled());
+    let cfg = s.app().media_cache.config().unwrap();
+    assert_eq!(cfg.cache_songs, 2);
+    let (source_name, source) = cfg.sources.iter().next().unwrap();
+    assert_eq!((source_name.as_str(), source.url.as_str()), ("settings", url.as_str()));
+    assert_eq!(source.token.as_deref(), Some("secret-token"));
+    assert_eq!(s.app().settings().remote_storage.token, "secret-token");
+
+    // The local file is gone, so the media cache must fetch it from the configured URL.
+    std::fs::remove_file(s.dir.join("library/song-0/instrumental.flac")).unwrap();
+    let body = s
+        .req(Method::GET, "/songs/song-0/files/instrumental.flac")
+        .bearer_auth(&o)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body.status(), 200);
+    assert_eq!(body.bytes().await.unwrap().as_ref(), b"remote-song-0-instrumental.flac");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // A URL change without a new token does not carry the old token to the new host.
+    let (st, _) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"url": "https://new.example"}}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert!(s.app().settings().remote_storage.token.is_empty());
+
+    // Saving other fields keeps the stored token, and disabling falls back to the environment.
+    let (st, _) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"enabled": false, "url": url, "token": "again"}}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(s.app().settings().remote_storage.token, "again");
+    let (st, _) = s
+        .call(Method::PATCH, "/settings", Some(&o), json!({"remote_storage": {"enabled": false}}))
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(s.app().settings().remote_storage.token, "again");
+    assert!(!s.app().media_cache.enabled());
+    s.stop().await;
+}

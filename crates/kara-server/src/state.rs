@@ -130,7 +130,10 @@ impl App {
         remote: Arc<crate::compute::remote::Remote>,
     ) -> Self {
         let setup_code = (!settings.setup_done).then(new_setup_code);
-        let media_cache = crate::media_cache::MediaCache::new(cfg.media_cache.clone());
+        let media_cache = crate::media_cache::MediaCache::new(crate::config::media_cache_config(
+            &settings.remote_storage,
+            cfg.media_cache.clone(),
+        ));
         let queued: Queued = db
             .read_sync(|c| crate::db::meta_get(c, WAITING))
             .unwrap_or_default()
@@ -260,6 +263,12 @@ impl App {
         }
         settings::save(&self.cfg, &new)?;
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new.clone());
+        if old.remote_storage != new.remote_storage {
+            self.media_cache.set_config(crate::config::media_cache_config(
+                &new.remote_storage,
+                self.cfg.media_cache.clone(),
+            ));
+        }
         if new.setup_done {
             *self.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }

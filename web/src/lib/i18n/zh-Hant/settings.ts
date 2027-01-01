@@ -38,6 +38,7 @@ export default {
     party: '派對規則',
     users: '使用者',
     library: '曲庫',
+    remote_storage: '遠端儲存',
     api: 'API',
     about: '關於',
   },
@@ -54,6 +55,7 @@ export default {
     party: '點歌順序、每人上限，以及誰可以切歌與插播。',
     users: '帳號、權限與 PIN。',
     library: '歌曲存放位置、用量，以及備份。',
+    remote_storage: '從遠端儲存空間取得缺少的歌曲媒體檔案。',
     api: '讓其他程式控制這套系統。',
     about: '版本與授權。',
   },
@@ -320,6 +322,22 @@ export default {
       h: '有變更時每天備份一次，保留最近 7 份。還原之前也會先保留目前的狀態。',
     },
     limit: { l: '用量上限', h: '達到上限後停止匯入新歌曲。' },
+    remote_enabled: {
+      l: '啟用遠端儲存',
+      h: '從設定的遠端儲存取得缺少的媒體。關閉或沒有填網址時，會改用伺服器環境變數的儲存設定。',
+    },
+    remote_url: {
+      l: '儲存網址',
+      h: '遠端儲存的位址，檔案會從 <url>/<歌曲 ID>/<檔案> 取得。',
+    },
+    remote_token: {
+      l: '存取權杖',
+      h: '要求時送出的 Bearer 權杖。權杖只存在伺服器上，之後不會再顯示；留空會保留已存的權杖。',
+    },
+    remote_cache_songs: {
+      l: '本機保留歌曲數',
+      h: '最多幾首歌曲的下載媒體留在這台電腦，最久沒用的會先移除。',
+    },
     docs: { l: 'API 文件', h: '列出所有可用的操作，可以直接在頁面上測試。' },
     tokens: { l: 'API 憑證', h: '讓其他程式以你的帳號操作。無法用來變更設定或管理帳號。' },
     token: { l: '使用方式', h: '每次要求都要帶上憑證。' },
@@ -1074,6 +1092,13 @@ export default {
     path_done: '曲庫位置已變更',
     biggest: '佔用最多的歌曲',
     failed: '無法計算用量：{e}',
+  },
+  remote: {
+    url_placeholder: 'https://storage.example.com',
+    token_placeholder: '留空以保留已存的權杖',
+    url_required: '請輸入儲存網址。',
+    url_bad: '請輸入 http:// 或 https:// 網址。',
+    cache_songs: '{n} 首',
   },
   backup: {
     title: '備份與還原',

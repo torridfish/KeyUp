@@ -238,6 +238,8 @@ sudo ./install.sh
 
 目前按需載入的 metadata 是播放、歌曲/匯出與房間 outline 需要的 `chart.json`、`f0.json`；library sharing 與重新處理仍需要本機的 metadata 檔。
 
+遠端儲存也可以在設定頁的「遠端儲存」設定。啟用並填入網址時會優先使用設定頁的內容；關閉或沒有網址時，則使用上表的環境變數設定。
+
 ## Docker 與 NAS
 
 映像檔是 `ghcr.io/owenliu0924/keyup`，支援 x86-64 與 ARM64。裡面只有伺服器，模型在第一次設定時選擇。

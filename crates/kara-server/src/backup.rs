@@ -468,7 +468,7 @@ fn public_settings(s: &AppSettings) -> ApiResult<Value> {
     }
     let mut v = serde_json::to_value(&s)?;
     for (at, keys) in [
-        ("", &["setup_done", "library_host"][..]),
+        ("", &["setup_done", "library_host", "remote_storage"][..]),
         ("/models", &["compute_hosts", "prefer_hosts"]),
         ("/network", &["ice_servers", "cert_path", "key_path"]),
         ("/import", &["cookies_file"]),
@@ -1673,6 +1673,7 @@ mod tests {
         }];
         a.import.proxy = Some("http://u:SECRET-3@p:1".into());
         a.import.cookies_file = Some("/home/SECRET-4".into());
+        a.remote_storage.token = "SECRET-remote".into();
         (a.party.fair_queue, a.audio.master, a.network.port) = (true, 0.4, 9999);
         let v = public_settings(&a).unwrap();
         assert!(!v.to_string().contains("SECRET"), "{v}");

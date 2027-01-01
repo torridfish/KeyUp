@@ -498,6 +498,37 @@ model! {
         pub items: Vec<BackgroundItem>,
     }
 }
+fn remote_cache_songs() -> u32 {
+    3
+}
+model! {
+    /// Remote media storage configured from the settings page. When disabled or without a URL,
+    /// the server falls back to the `KARAOKE_STORAGE_CATALOG` / `KARAOKE_MEDIA_SOURCE`
+    /// environment configuration.
+    pub struct RemoteStorageSettings {
+        #[serde(default)]
+        pub enabled: bool,
+        #[serde(default)]
+        pub url: String,
+        /// Bearer token for the remote storage. Always returned as an empty string when settings
+        /// are read; leave it empty when saving to keep the stored token unless the URL changes.
+        #[serde(default)]
+        pub token: String,
+        /// Maximum number of songs whose media files stay cached locally.
+        #[serde(default = "remote_cache_songs")]
+        pub cache_songs: u32,
+    }
+}
+impl Default for RemoteStorageSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: String::new(),
+            cache_songs: remote_cache_songs(),
+        }
+    }
+}
 model! {
     pub struct AppSettings {
         pub setup_done: bool,
@@ -515,6 +546,9 @@ model! {
         /// When set, songs are stored on this host.
         #[serde(default)]
         pub library_host: Option<LibraryHost>,
+        /// Remote media storage configured from the settings page.
+        #[serde(default)]
+        pub remote_storage: RemoteStorageSettings,
         pub network: NetworkSettings,
         pub import: ImportSettings,
         pub party: PartySettings,
@@ -914,6 +948,7 @@ impl AppSettings {
                 prefer_hosts: true,
             },
             library_host: None,
+            remote_storage: RemoteStorageSettings::default(),
             network: NetworkSettings {
                 port: 7800,
                 lan: false,
@@ -1250,6 +1285,17 @@ mod tests {
         v["models"].as_object_mut().unwrap().remove("languages");
         let s: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(s.models.languages, [Lang::Zh, Lang::Ja, Lang::Ko, Lang::En]);
+    }
+    #[test]
+    fn old_settings_without_remote_storage_use_defaults() {
+        let mut v =
+            serde_json::to_value(AppSettings::for_scenario(Scenario::Personal, String::new()))
+                .unwrap();
+        v.as_object_mut().unwrap().remove("remote_storage");
+        let s: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.remote_storage, RemoteStorageSettings::default());
+        assert!(!s.remote_storage.enabled && s.remote_storage.url.is_empty());
+        assert!(s.remote_storage.token.is_empty() && s.remote_storage.cache_songs == 3);
     }
     #[test]
     fn old_pitch_settings_show_techniques_in_colour() {

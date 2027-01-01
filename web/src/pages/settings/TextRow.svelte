@@ -5,12 +5,14 @@
   import { label, type ItemId } from './sections';
   /**
    * Text setting. Saves on leaving the field or pressing Enter; with `confirm` true, "Apply" must
-   * be pressed.
+   * be pressed. `type="password"` hides secrets and `clear` empties the field after saving.
    */
   let {
     id,
     value,
     placeholder,
+    type = 'text',
+    clear = false,
     confirm = false,
     note,
     inputmode,
@@ -20,6 +22,8 @@
     id: ItemId;
     value: string;
     placeholder?: string;
+    type?: 'text' | 'password';
+    clear?: boolean;
     confirm?: boolean;
     note?: string | null;
     inputmode?: 'url' | 'numeric' | 'text';
@@ -37,7 +41,11 @@
     busy = true;
     const ok = await onsave(draft.trim());
     busy = false;
-    if (ok === false && !confirm) draft = value;
+    if (ok === false) {
+      if (!confirm) draft = value;
+    } else if (clear) {
+      draft = '';
+    }
   }
 </script>
 
@@ -45,6 +53,7 @@
   <div class="line">
     <input
       bind:value={draft}
+      {type}
       {placeholder}
       {inputmode}
       aria-label={label(id)}

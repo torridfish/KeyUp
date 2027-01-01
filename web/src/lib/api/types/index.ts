@@ -144,6 +144,7 @@ export type { Readiness } from './Readiness';
 export type { ReactionLevel } from './ReactionLevel';
 export type { Relay } from './Relay';
 export type { RelayOrder } from './RelayOrder';
+export type { RemoteStorageSettings } from './RemoteStorageSettings';
 export type { ReverbKind } from './ReverbKind';
 export type { ReviewLyrics } from './ReviewLyrics';
 export type { Role } from './Role';

@@ -1,6 +1,7 @@
 import {
   AudioLines,
   Boxes,
+  Cloud,
   Code,
   Download,
   Gauge,
@@ -269,6 +270,13 @@ export const SECTIONS: Section[] = [
     items: ['path', 'rescan', 'usage', 'limit', 'backup', 'restore', 'backup_copies'],
     words:
       '備份 還原 backup restore 匯出 換電腦 备份 还原 导出 export migrate move disk バックアップ 復元 書き出し 引っ越し',
+  },
+  {
+    id: 'remote_storage',
+    icon: Cloud,
+    items: ['remote_enabled', 'remote_url', 'remote_token', 'remote_cache_songs'],
+    words:
+      'remote storage media cache token url 遠端儲存 遠端 远端 远程 ストレージ リモート 缓存 快取 キャッシュ',
   },
   { id: 'api', icon: Code, member: true, items: ['f_public_api', 'tokens', 'token', 'docs'] },
   {

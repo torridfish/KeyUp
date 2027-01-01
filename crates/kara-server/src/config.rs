@@ -1,5 +1,5 @@
 use crate::services::Services;
-use kara_core::Scenario;
+use kara_core::{RemoteStorageSettings, Scenario};
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -42,14 +42,14 @@ impl Range {
 }
 
 /// One remote storage: a base URL and an optional bearer token.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct MediaSourceConfig {
     pub url: String,
     #[serde(default)]
     pub token: Option<String>,
 }
 /// Optional per-song overrides selecting a storage source for metadata or media.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct SongStorageConfig {
     #[serde(default)]
     pub source: Option<String>,
@@ -70,7 +70,7 @@ pub struct StorageCatalog {
 }
 /// Options for remote media: metadata stays in the library folder, while large media files are
 /// downloaded on demand and cached locally.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaCacheConfig {
     /// Named HTTP storage sources. Files are requested as `<url>/<song id>/<name>`.
     pub sources: std::collections::HashMap<String, MediaSourceConfig>,
@@ -80,6 +80,27 @@ pub struct MediaCacheConfig {
     pub songs: std::collections::HashMap<String, SongStorageConfig>,
     /// Maximum number of songs whose media files may stay in the local cache.
     pub cache_songs: usize,
+}
+/// Build the media cache configuration from the settings page. When remote storage is disabled or
+/// has no URL, the environment/catalog configuration is used instead.
+pub fn media_cache_config(
+    settings: &RemoteStorageSettings,
+    fallback: Option<MediaCacheConfig>,
+) -> Option<MediaCacheConfig> {
+    let url = settings.url.trim().trim_end_matches('/');
+    if !settings.enabled || url.is_empty() {
+        return fallback;
+    }
+    let token = Some(settings.token.trim().to_owned()).filter(|t| !t.is_empty());
+    Some(MediaCacheConfig {
+        sources: std::collections::HashMap::from([(
+            "settings".to_owned(),
+            MediaSourceConfig { url: url.to_owned(), token },
+        )]),
+        default_source: Some("settings".to_owned()),
+        songs: std::collections::HashMap::new(),
+        cache_songs: settings.cache_songs.max(1) as usize,
+    })
 }
 /// Options for demo data.
 #[derive(Debug, Clone, Default)]
@@ -221,5 +242,56 @@ impl ServerConfig {
             });
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fallback() -> MediaCacheConfig {
+        MediaCacheConfig {
+            sources: std::collections::HashMap::from([(
+                "env".to_owned(),
+                MediaSourceConfig { url: "https://env.example".into(), token: None },
+            )]),
+            default_source: Some("env".to_owned()),
+            songs: std::collections::HashMap::new(),
+            cache_songs: 3,
+        }
+    }
+
+    #[test]
+    fn remote_settings_override_the_env_catalog() {
+        let s = RemoteStorageSettings {
+            enabled: true,
+            url: " https://storage.example/base/ ".into(),
+            token: " secret ".into(),
+            cache_songs: 5,
+        };
+        let cfg = media_cache_config(&s, Some(fallback())).unwrap();
+        assert_eq!(cfg.default_source.as_deref(), Some("settings"));
+        assert_eq!(cfg.cache_songs, 5);
+        let source = cfg.sources.get("settings").unwrap();
+        assert_eq!(source.url, "https://storage.example/base");
+        assert_eq!(source.token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn unset_remote_settings_fall_back_to_the_env_catalog() {
+        let mut s = RemoteStorageSettings::default();
+        assert_eq!(media_cache_config(&s, None), None);
+        assert_eq!(media_cache_config(&s, Some(fallback())).unwrap().cache_songs, 3);
+        s.url = "https://ignored.example".into();
+        assert!(media_cache_config(&s, Some(fallback())).unwrap().sources.contains_key("env"));
+        s.enabled = true;
+        s.token = "   ".into();
+        let cfg = media_cache_config(&s, Some(fallback())).unwrap();
+        assert_eq!(cfg.sources["settings"].token, None);
+        assert_eq!(cfg.cache_songs, 3);
+        s.cache_songs = 0;
+        assert_eq!(media_cache_config(&s, None).unwrap().cache_songs, 1);
+        s.url = "   ".into();
+        assert_eq!(media_cache_config(&s, None), None);
     }
 }

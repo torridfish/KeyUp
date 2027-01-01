@@ -239,6 +239,8 @@ For every option, run `karaoke-server --help`.
 
 On-demand metadata currently covers `chart.json` and `f0.json` for playback, song/export and room outlines. Library sharing and reprocessing still expect local metadata files.
 
+Remote storage can also be configured on the settings page (`Settings → Remote storage`). When it is enabled with a URL it takes precedence over the environment variables above; when it is off or has no URL, the environment configuration is used instead.
+
 ## Docker and NAS
 
 The image is `ghcr.io/owenliu0924/keyup`, for x86-64 and ARM64. It contains the server without any models; choose them in the first setup.

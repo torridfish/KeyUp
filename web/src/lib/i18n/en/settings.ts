@@ -41,6 +41,7 @@ export default {
     party: 'Party rules',
     users: 'Users',
     library: 'Library',
+    remote_storage: 'Remote storage',
     api: 'API',
     about: 'About',
   },
@@ -57,6 +58,7 @@ export default {
     party: 'Queue order, limits, and who can skip or play next.',
     users: 'Accounts, roles and PINs.',
     library: 'Where songs are stored, space used and backups.',
+    remote_storage: 'Fetch missing song media files from a remote storage.',
     api: 'Let other programs control KeyUp.',
     about: 'Version and licenses.',
   },
@@ -506,6 +508,22 @@ export default {
       h: 'Made daily when something changes, keeping the last 7. The current state is also saved before you restore.',
     },
     limit: { l: 'Storage limit', h: 'Stops importing new songs at this limit.' },
+    remote_enabled: {
+      l: 'Use remote storage',
+      h: 'Fetch missing media from the configured remote storage. When off or without a URL, the server’s environment storage configuration is used.',
+    },
+    remote_url: {
+      l: 'Storage URL',
+      h: 'Base address of the remote storage. Files are requested as <url>/<song ID>/<file>.',
+    },
+    remote_token: {
+      l: 'Access token',
+      h: 'Bearer token sent with requests. It is kept on the server and never shown again; leave blank to keep the stored token.',
+    },
+    remote_cache_songs: {
+      l: 'Songs kept locally',
+      h: 'How many songs may keep downloaded media files on this computer. The least recently used songs are removed first.',
+    },
     docs: { l: 'API docs', h: 'Lists everything the API can do and lets you try it on the page.' },
     tokens: {
       l: 'API tokens',
@@ -1331,6 +1349,13 @@ export default {
     path_done: 'Library folder changed',
     biggest: 'Largest songs',
     failed: 'Couldn’t calculate storage: {e}',
+  },
+  remote: {
+    url_placeholder: 'https://storage.example.com',
+    token_placeholder: 'Leave blank to keep the stored token',
+    url_required: 'Enter a storage URL.',
+    url_bad: 'Enter an http:// or https:// URL.',
+    cache_songs: '{n} {n|song|songs}',
   },
   backup: {
     title: 'Backup and restore',
