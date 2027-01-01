@@ -27,7 +27,8 @@ use tokio::sync::Notify;
 const MAX_ROOMS: usize = 200;
 const EMPTY_ROOM_MS: f64 = 600_000.0;
 const CODE_DIGITS: usize = 6;
-/// How long an action waits for a missing remote chart before going on with what is local.
+/// How long one room action waits in total for missing remote charts before going on with what is
+/// local.
 const OUTLINE_FETCH_WAIT: Duration = Duration::from_millis(800);
 /// How many charts are fetched at once.
 const OUTLINE_FETCH_CONCURRENCY: usize = 4;
@@ -395,17 +396,21 @@ impl App {
             if !waiting.is_empty() {
                 let lib = self.library();
                 let cache = &self.media_cache;
+                // One deadline for the whole batch, so many songs cannot multiply the wait.
+                let deadline = tokio::time::Instant::now() + OUTLINE_FETCH_WAIT;
                 let results: Vec<(Id, bool)> =
                     futures_util::stream::iter(waiting.into_iter().map(|s| {
                         let lib = lib.clone();
                         let id = s.id;
                         async move {
-                            let r = tokio::time::timeout(
-                                OUTLINE_FETCH_WAIT,
-                                cache.ensure_optional(&lib, &id, "chart.json"),
+                            // A missing chart (404) is a failure too, so it is not requested again
+                            // by every following room action.
+                            let r = tokio::time::timeout_at(
+                                deadline,
+                                cache.ensure(&lib, &id, "chart.json"),
                             )
                             .await;
-                            let ok = matches!(r, Ok(Ok(())));
+                            let ok = matches!(r, Ok(Ok(_)));
                             (id, ok)
                         }
                     }))

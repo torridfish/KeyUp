@@ -1106,6 +1106,7 @@ export default {
     token_placeholder: '留空以保留已保存的令牌',
     token_new_placeholder: 'Bearer 令牌',
     remove: '移除令牌',
+    token_dropped: '远程存储网址已更改，先前保存的令牌已移除。',
     url_bad: '请输入 http:// 或 https:// 网址。',
     cache_songs: '{n} 首',
   },

@@ -337,31 +337,41 @@ pub fn public(s: &AppSettings) -> AppSettings {
     }
     s.remote_storage.has_token = !s.remote_storage.token.is_empty();
     s.remote_storage.token.clear();
+    s.remote_storage.token_dropped = false;
     s
 }
 /// Keep the stored remote storage token when the URL is unchanged (after normalization) and the
-/// patch leaves the token empty; null removes the stored token even when the URL is unchanged; when
-/// the URL changes without a new token, drop the old token instead of sending it to the new host.
-pub fn keep_remote_secret(old: &AppSettings, new: &mut AppSettings, patch: &Value) {
+/// patch leaves the token empty; null removes the stored token even when the URL is unchanged.
+/// A token saved before any URL was configured belongs to whichever URL is set next. When a real
+/// host changes and no new token is given, drop the old token instead of sending it to the new
+/// host, and return `true` so the settings response can tell the screen that it happened.
+pub fn keep_remote_secret(old: &AppSettings, new: &mut AppSettings, patch: &Value) -> bool {
     let token = patch.get("remote_storage").and_then(Value::as_object).and_then(|o| o.get("token"));
     if token.is_some_and(Value::is_null) {
         new.remote_storage.token.clear();
-        return;
+        return false;
     }
     if token.and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
-        return;
+        return false;
     }
-    if normalize_remote_url(&new.remote_storage.url)
-        == normalize_remote_url(&old.remote_storage.url)
-    {
+    let old_url = normalize_remote_url(&old.remote_storage.url);
+    let new_url = normalize_remote_url(&new.remote_storage.url);
+    if new_url == old_url || old_url.is_empty() {
         if new.remote_storage.token.is_empty()
             || new.remote_storage.token == old.remote_storage.token
         {
             new.remote_storage.token = old.remote_storage.token.clone();
         }
-    } else if new.remote_storage.token == old.remote_storage.token {
-        new.remote_storage.token.clear();
+        return false;
     }
+    if !old.remote_storage.token.is_empty()
+        && (new.remote_storage.token.is_empty()
+            || new.remote_storage.token == old.remote_storage.token)
+    {
+        new.remote_storage.token.clear();
+        return true;
+    }
+    false
 }
 /// Ordinary settings can only change the other host's name and usage (`download`, `keep_gb`), or
 /// disconnect. Changing hosts requires pairing again, so the credentials are never sent to another
@@ -658,6 +668,7 @@ mod tests {
             url: "https://storage.example/".into(),
             token: "secret".into(),
             has_token: false,
+            token_dropped: false,
             cache_songs: 4,
         };
         assert!(validate(&mut a).is_ok());
@@ -694,49 +705,65 @@ mod tests {
     }
     #[test]
     fn remote_storage_token_follows_the_url() {
-        let old = s();
-        let mut old = old;
+        let mut old = s();
         old.remote_storage = RemoteStorageSettings {
             enabled: true,
             url: "https://old.example".into(),
             token: "secret".into(),
             has_token: false,
+            token_dropped: false,
             cache_songs: 3,
         };
         let mut keep = old.clone();
         let p = json!({"remote_storage": {"enabled": true}});
-        keep_remote_secret(&old, &mut keep, &p);
+        assert!(!keep_remote_secret(&old, &mut keep, &p));
         assert_eq!(keep.remote_storage.token, "secret");
 
         // A cosmetic URL edit (whitespace, trailing slash) keeps the token.
         let mut cosmetic = old.clone();
         cosmetic.remote_storage.url = " https://old.example/ ".into();
         let p = json!({"remote_storage": {"url": " https://old.example/ "}});
-        keep_remote_secret(&old, &mut cosmetic, &p);
+        assert!(!keep_remote_secret(&old, &mut cosmetic, &p));
         assert_eq!(cosmetic.remote_storage.token, "secret");
+
+        // A token saved before any URL is set is kept when the URL is filled in.
+        let mut early = s();
+        early.remote_storage = RemoteStorageSettings {
+            enabled: true,
+            url: String::new(),
+            token: "early-secret".into(),
+            has_token: false,
+            token_dropped: false,
+            cache_songs: 3,
+        };
+        let mut configured = early.clone();
+        configured.remote_storage.url = "https://new.example".into();
+        let p = json!({"remote_storage": {"url": "https://new.example"}});
+        assert!(!keep_remote_secret(&early, &mut configured, &p));
+        assert_eq!(configured.remote_storage.token, "early-secret");
 
         let mut cleared = old.clone();
         cleared.remote_storage.url = "https://new.example".into();
         let p = json!({"remote_storage": {"url": "https://new.example"}});
-        keep_remote_secret(&old, &mut cleared, &p);
+        assert!(keep_remote_secret(&old, &mut cleared, &p));
         assert!(cleared.remote_storage.token.is_empty());
 
         let mut given = old.clone();
         given.remote_storage.url = "https://new.example".into();
         given.remote_storage.token = "new-secret".into();
         let p = json!({"remote_storage": {"url": "https://new.example", "token": "new-secret"}});
-        keep_remote_secret(&old, &mut given, &p);
+        assert!(!keep_remote_secret(&old, &mut given, &p));
         assert_eq!(given.remote_storage.token, "new-secret");
 
         let mut blank = old.clone();
         let p = json!({"remote_storage": {"token": ""}});
-        keep_remote_secret(&old, &mut blank, &p);
+        assert!(!keep_remote_secret(&old, &mut blank, &p));
         assert_eq!(blank.remote_storage.token, "secret");
 
         // null removes the stored token even when the URL stays the same.
         let mut removed = old.clone();
         let p = json!({"remote_storage": {"token": null}});
-        keep_remote_secret(&old, &mut removed, &p);
+        assert!(!keep_remote_secret(&old, &mut removed, &p));
         assert!(removed.remote_storage.token.is_empty());
     }
 }

@@ -268,6 +268,7 @@ mod tests {
             url: " https://storage.example/base/ ".into(),
             token: " secret ".into(),
             has_token: false,
+            token_dropped: false,
             cache_songs: 5,
         };
         let cfg = media_cache_config(&s, Some(fallback())).unwrap();

@@ -1098,6 +1098,7 @@ export default {
     token_placeholder: '留空以保留已存的權杖',
     token_new_placeholder: 'Bearer 權杖',
     remove: '移除權杖',
+    token_dropped: '遠端儲存網址已變更，先前儲存的權杖已移除。',
     url_bad: '請輸入 http:// 或 https:// 網址。',
     cache_songs: '{n} 首',
   },

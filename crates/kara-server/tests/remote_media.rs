@@ -697,3 +697,232 @@ async fn native_audio_load_does_not_wait_for_stalled_optional_pitch() {
     let _ = release.send(true);
     s.stop().await;
 }
+
+/// A cover is fetched on demand by the image route and by export, but is never indexed for
+/// eviction, so removing other media cannot lose it.
+#[tokio::test]
+async fn covers_are_fetched_on_request_and_export_without_being_cached() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let cover = b"\xff\xd8\xffremote-cover".to_vec();
+    let song_path = lib.join("song-0/song.json");
+    let mut song: Value = serde_json::from_slice(&std::fs::read(&song_path).unwrap()).unwrap();
+    song["cover"] = json!({
+        "path": "cover.jpg",
+        "mime": "image/jpeg",
+        "bytes": cover.len() as f64,
+        "gain_db": 0.0
+    });
+    std::fs::write(&song_path, serde_json::to_vec(&song).unwrap()).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let cov = cover.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let h = h.clone();
+            let cov = cov.clone();
+            async move {
+                if name == "cover.jpg" {
+                    h.fetch_add(1, SeqCst);
+                    return (StatusCode::OK, cov).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+
+    let indexed_cover = || {
+        std::fs::read(lib.join(".media-cache.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["files"].get("song-0").and_then(|f| f.get("cover.jpg")).is_some())
+    };
+
+    // The image route fetches a missing cover instead of returning 404.
+    let r =
+        s.req(Method::GET, "/songs/song-0/files/cover.jpg").bearer_auth(&o).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), cover.as_slice());
+    assert_eq!(hits.load(SeqCst), 1);
+    assert_eq!(std::fs::read(lib.join("song-0/cover.jpg")).unwrap(), cover);
+    assert!(!indexed_cover());
+
+    // Export fetches a missing cover too, and includes it in the archive.
+    std::fs::remove_file(lib.join("song-0/cover.jpg")).unwrap();
+    let (st, e) = s
+        .post(
+            "/songs/export",
+            Some(&o),
+            json!({"song_ids": ["song-0"], "playlist_id": null, "video": false, "original": true}),
+        )
+        .await;
+    assert_eq!(st, 201, "{e}");
+    let u = e["download_url"].as_str().unwrap().strip_prefix("/api/v1").unwrap();
+    let bytes = s.req(Method::GET, u).bearer_auth(&o).send().await.unwrap().bytes().await.unwrap();
+    assert!(
+        bytes.windows(cover.len()).any(|w| w == cover.as_slice()),
+        "the fetched cover is in the archive"
+    );
+    assert_eq!(hits.load(SeqCst), 2);
+    assert!(!indexed_cover());
+
+    // Once local, the cover is served without another remote request.
+    let r =
+        s.req(Method::GET, "/songs/song-0/files/cover.jpg").bearer_auth(&o).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), cover.as_slice());
+    assert_eq!(hits.load(SeqCst), 2);
+    s.stop().await;
+}
+
+/// A chart the remote store does not have (404) counts as a failure, so the next room action does
+/// not immediately ask for it again.
+#[tokio::test]
+async fn room_outlines_remember_missing_chart_as_failure() {
+    let s =
+        start(Opts { patch: json!({"party": {"autoplay": false}}), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    let lib = s.dir.join("library");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let h = h.clone();
+            async move {
+                if name == "chart.json" {
+                    h.fetch_add(1, SeqCst);
+                    return (StatusCode::NOT_FOUND, "missing").into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    remote_source(&s, &o, url).await;
+    std::fs::remove_file(lib.join("song-0/chart.json")).unwrap();
+
+    let (a, _) = s.account("A", Role::Member).await;
+    let (b, _) = s.account("B", Role::Member).await;
+    let pa = s.get("/me", Some(&a)).await.1["profile"].clone();
+    let pb = s.get("/me", Some(&b)).await.1["profile"].clone();
+    let singers = json!([
+        {"part": "a", "profile": pa},
+        {"part": "b", "profile": pb}
+    ]);
+    let mut w = s.ws(json!({"kind": "stage"})).await;
+    w.send(json!({
+        "type": "enqueue",
+        "song_id": "song-0",
+        "key": null,
+        "next": false,
+        "singers": singers.clone()
+    }))
+    .await;
+    let r =
+        w.room("two singers queued", |r| r["queue"].as_array().is_some_and(|q| q.len() == 1)).await;
+    assert_eq!(hits.load(SeqCst), 1);
+    let item = r["queue"][0]["id"].clone();
+
+    let started = Instant::now();
+    w.send(json!({
+        "type": "update_item",
+        "item_id": item,
+        "rate": 1.1,
+        "singers": singers,
+        "key": null,
+        "scoring": null,
+        "reactions": null,
+        "keep": null
+    }))
+    .await;
+    w.room("updated", |r| r["queue"][0]["rate"] == 1.1).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the missing chart was requested again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits.load(SeqCst), 1, "a 404 was remembered as a failure");
+    s.stop().await;
+}
+
+/// Many uncached duet songs share one deadline, so one room action does not wait for each song in
+/// turn, and all the failed charts are remembered together.
+#[tokio::test]
+async fn room_outlines_many_stalled_songs_share_one_deadline() {
+    let s =
+        start(Opts { patch: json!({"party": {"autoplay": false}}), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    let lib = s.dir.join("library");
+    let chart0 = std::fs::read(lib.join("song-0/chart.json")).unwrap();
+    let base: Value =
+        serde_json::from_slice(&std::fs::read(lib.join("song-0/song.json")).unwrap()).unwrap();
+    let mut songs = Vec::new();
+    for i in 0..40 {
+        let id = format!("stress-{i:02}");
+        let dir = lib.join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut song = base.clone();
+        song["id"] = json!(id);
+        let bytes = serde_json::to_vec(&song).unwrap();
+        std::fs::write(dir.join("song.json"), &bytes).unwrap();
+        songs.push(serde_json::from_slice::<Song>(&bytes).unwrap());
+    }
+
+    let (release, eventually) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let c0 = chart0.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let mut wait = eventually.clone();
+            let h = h.clone();
+            let c0 = c0.clone();
+            async move {
+                if name == "chart.json" {
+                    h.fetch_add(1, SeqCst);
+                    if tokio::time::timeout(Duration::from_secs(4), wait.wait_for(|v| *v))
+                        .await
+                        .is_err()
+                    {
+                        return (StatusCode::NOT_FOUND, "timeout").into_response();
+                    }
+                    return (StatusCode::OK, c0).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    remote_source(&s, &o, url).await;
+
+    let started = Instant::now();
+    let outlines = s.app().outlines(songs.clone()).await;
+    let elapsed = started.elapsed();
+    assert!(outlines.is_empty());
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "one action waited for every song in turn: {elapsed:?}"
+    );
+    let n = hits.load(SeqCst);
+    let started = Instant::now();
+    let outlines = s.app().outlines(songs).await;
+    assert!(outlines.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "failed charts were requested again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits.load(SeqCst), n, "all failed charts were remembered");
+    let _ = release.send(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.stop().await;
+}

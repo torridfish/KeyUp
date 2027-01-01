@@ -18,6 +18,11 @@ token: string,
  */
 has_token: boolean, 
 /**
+ * True in the response to a settings change when a stored token was removed because the
+ * storage URL changed. Only sent in settings responses.
+ */
+token_dropped: boolean, 
+/**
  * Maximum number of songs whose media files stay cached locally.
  */
 cache_songs: number, };

@@ -601,13 +601,9 @@ pub async fn file(
     if !mime.starts_with("image/") {
         app.remote.library.touch(&id);
     }
-    let path = if mime.starts_with("image/") {
-        // Covers are small metadata kept beside song.json; never let a cover request reorder the
-        // media cache's LRU list.
-        library::dir(&app.library(), &id)?.join(&name)
-    } else {
-        app.media_cache.ensure(&app.library(), &id, &name).await?
-    };
+    // Covers are fetched on demand like media, but the cache never indexes or touches LRU for
+    // them, so they are never evicted and an image request does not reorder the cache.
+    let path = app.media_cache.ensure(&app.library(), &id, &name).await?;
     // Reprocessing replaces files: only URLs with ?v= are cached permanently; the rest are
     // revalidated by ETag every time.
     let cache = if v.v.is_some() {

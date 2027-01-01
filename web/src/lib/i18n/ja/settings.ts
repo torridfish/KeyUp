@@ -1324,6 +1324,7 @@ export default {
     token_placeholder: '空欄で保存済みのトークンを維持',
     token_new_placeholder: 'ベアラートークン',
     remove: 'トークンを削除',
+    token_dropped: 'ストレージURLが変わったため、保存されていたトークンは削除されました。',
     url_bad: 'http:// または https:// のURLを入力してください。',
     cache_songs: '{n}曲',
   },

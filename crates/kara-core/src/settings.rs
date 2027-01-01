@@ -519,6 +519,10 @@ model! {
         /// token is done with `token`.
         #[serde(default, skip_deserializing)]
         pub has_token: bool,
+        /// True in the response to a settings change when a stored token was removed because the
+        /// storage URL changed. Only sent in settings responses.
+        #[serde(default, skip_deserializing)]
+        pub token_dropped: bool,
         /// Maximum number of songs whose media files stay cached locally.
         #[serde(default = "remote_cache_songs")]
         pub cache_songs: u32,
@@ -531,6 +535,7 @@ impl Default for RemoteStorageSettings {
             url: String::new(),
             token: String::new(),
             has_token: false,
+            token_dropped: false,
             cache_songs: remote_cache_songs(),
         }
     }

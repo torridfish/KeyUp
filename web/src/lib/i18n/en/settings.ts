@@ -1355,6 +1355,7 @@ export default {
     token_placeholder: 'Leave blank to keep the stored token',
     token_new_placeholder: 'Bearer token',
     remove: 'Remove token',
+    token_dropped: 'The saved token was removed because the storage URL changed.',
     url_bad: 'Enter an http:// or https:// URL.',
     cache_songs: '{n} {n|song|songs}',
   },

@@ -585,6 +585,7 @@ async fn settings_configure_remote_storage_at_runtime() {
     assert_eq!(st, 200, "{saved}");
     assert_eq!(saved["remote_storage"]["token"], "");
     assert_eq!(saved["remote_storage"]["has_token"], true);
+    assert_eq!(saved["remote_storage"]["token_dropped"], false);
     assert!(s.app().media_cache.enabled());
     let cfg = s.app().media_cache.config().unwrap();
     assert_eq!(cfg.cache_songs, 2);
@@ -630,6 +631,7 @@ async fn settings_configure_remote_storage_at_runtime() {
         .await;
     assert_eq!(st, 200);
     assert_eq!(saved["remote_storage"]["has_token"], false);
+    assert_eq!(saved["remote_storage"]["token_dropped"], true);
     assert!(s.app().settings().remote_storage.token.is_empty());
 
     // Saving other fields keeps the stored token, and disabling falls back to the environment.
@@ -673,5 +675,114 @@ async fn settings_configure_remote_storage_at_runtime() {
             .await;
         assert_eq!(st, 400, "{url}");
     }
+    s.stop().await;
+}
+
+/// A token saved before the URL is configured belongs to the URL set next; only a real host
+/// change drops it, and the response tells the screen so it can show a notice.
+#[tokio::test]
+async fn remote_storage_token_saved_before_url_is_kept_and_host_change_notices() {
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+
+    // Save the token while the URL is still empty.
+    let (st, saved) = s
+        .call(Method::PATCH, "/settings", Some(&o), json!({"remote_storage": {"token": "early"}}))
+        .await;
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["remote_storage"]["token"], "");
+    assert_eq!(saved["remote_storage"]["has_token"], true);
+    assert_eq!(saved["remote_storage"]["token_dropped"], false);
+    assert_eq!(s.app().settings().remote_storage.token, "early");
+
+    // Setting the first real URL keeps the token saved before it.
+    let (st, saved) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"url": "https://storage.example"}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["remote_storage"]["has_token"], true);
+    assert_eq!(saved["remote_storage"]["token_dropped"], false);
+    assert_eq!(s.app().settings().remote_storage.token, "early");
+
+    // Moving to a different host without a new token drops it and reports the drop once.
+    let (st, saved) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"url": "https://other.example"}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["remote_storage"]["has_token"], false);
+    assert_eq!(saved["remote_storage"]["token_dropped"], true);
+    assert!(s.app().settings().remote_storage.token.is_empty());
+
+    let (st, got) = s.get("/settings", Some(&o)).await;
+    assert_eq!(st, 200);
+    assert_eq!(got["remote_storage"]["has_token"], false);
+    assert_eq!(got["remote_storage"]["token_dropped"], false);
+    s.stop().await;
+}
+
+/// The hourly maintenance task enforces the cache song limit even when no download or settings
+/// change happens to trigger eviction.
+#[tokio::test]
+async fn hourly_maintenance_enforces_the_media_cache_limit() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    let mut files = serde_json::Map::new();
+    for (id, age) in [("song-0", 7200), ("song-1", 5400), ("song-2", 3600)] {
+        let p = lib.join(id).join("instrumental.flac");
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+        let m = std::fs::metadata(&p).unwrap();
+        let since = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        files.insert(
+            id.to_owned(),
+            json!({
+                "instrumental.flac": {
+                    "bytes": m.len(),
+                    "modified_ns": since.as_nanos() as u64
+                }
+            }),
+        );
+    }
+    std::fs::write(lib.join(".media-cache.json"), json!({"files": files}).to_string()).unwrap();
+
+    let s = start(Opts {
+        dir: Some(dir),
+        patch: json!({"remote_storage": {
+            "enabled": true,
+            "url": "http://127.0.0.1:9",
+            "cache_songs": 1
+        }}),
+        ..Default::default()
+    })
+    .await;
+
+    let p = |id: &str| lib.join(id).join("instrumental.flac");
+    let mut evicted = false;
+    for _ in 0..200 {
+        if !p("song-0").exists() && !p("song-1").exists() && p("song-2").exists() {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(evicted, "the hourly maintenance task did not enforce the cache limit");
+    assert!(lib.join("song-0/song.json").exists());
+    assert!(lib.join("song-1/song.json").exists());
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(lib.join(".media-cache.json")).unwrap()).unwrap();
+    assert!(index["files"].get("song-0").is_none());
+    assert!(index["files"].get("song-1").is_none());
+    assert!(index["files"].get("song-2").is_some());
     s.stop().await;
 }

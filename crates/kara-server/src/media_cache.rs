@@ -2,8 +2,9 @@
 //!
 //! A song folder always keeps its metadata (`song.json`, `chart.json`, `f0.json`, cover, ...).
 //! Large media files may be absent; when a client asks for one, it is fetched from the configured
-//! remote store into the song folder and kept in a small LRU cache of songs. Only files recorded
-//! in `.media-cache.json` are ever evicted, and metadata files are never removed.
+//! remote store into the song folder and kept in a small LRU cache of songs. Only media files
+//! recorded in `.media-cache.json` are ever evicted; metadata files and covers are never indexed
+//! for eviction and are never removed.
 use crate::{
     config::{MediaCacheConfig, MediaSourceConfig},
     error::{ApiResult, AppError},
@@ -126,6 +127,14 @@ struct Inner {
     evicting: tokio::sync::Mutex<()>,
     /// Serializes index writes so an older snapshot cannot overwrite a newer one.
     saving: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    hooks: Mutex<Hooks>,
+}
+#[cfg(test)]
+#[derive(Default)]
+struct Hooks {
+    before_evict_delete: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    before_install: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 #[derive(Clone)]
 pub struct MediaCache {
@@ -168,6 +177,8 @@ impl MediaCache {
                 holds: Mutex::new(HashMap::new()),
                 evicting: tokio::sync::Mutex::new(()),
                 saving: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                hooks: Mutex::new(Hooks::default()),
             }),
         }
     }
@@ -198,8 +209,8 @@ impl MediaCache {
         *g.entry(id.to_owned()).or_insert(0) += 1;
         MediaCacheHold { inner: self.inner.clone(), id: id.to_owned() }
     }
-    /// Evict cached songs above the current `cache_songs` limit immediately. Call after a
-    /// configuration change lowers the limit.
+    /// Evict cached songs above the current `cache_songs` limit. Call after a configuration change
+    /// lowers the limit and from the hourly maintenance task.
     pub async fn enforce_limit(&self, library_path: &Path) {
         if !self.enabled() {
             return;
@@ -346,7 +357,7 @@ impl Inner {
         }
         let path = dir.join(name);
         if path.is_file() {
-            if !is_metadata(name) {
+            if is_cached_asset(name) {
                 this.touch(Some(library_path), id);
             }
             return Ok(path);
@@ -423,7 +434,7 @@ impl Inner {
         };
         let guard = lock.lock_owned().await;
         if path.is_file() {
-            if !is_metadata(name) {
+            if is_cached_asset(name) {
                 this.touch(Some(library_path), id);
             }
             return Ok(path);
@@ -541,14 +552,28 @@ impl Inner {
             }
         }
         let target = dir.join(&name);
-        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-            // Something else, such as the pipeline, created the file while it was downloading.
-            // Keep the local file; dropping `part` removes the temporary copy.
-            return Ok(());
+        #[cfg(test)]
+        {
+            let hook = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).before_install.clone();
+            if let Some(f) = hook {
+                f(&target);
+            }
         }
-        tokio::fs::rename(&tmp, &target).await.map_err(AppError::internal)?;
-        part.disarm();
-        if is_meta {
+        // Install without replacing a file that the pipeline or a reimport created locally while
+        // the download was running. `hard_link` is atomic and fails when the target exists.
+        match tokio::fs::hard_link(&tmp, &target).await {
+            Ok(()) => {
+                if tokio::fs::remove_file(&tmp).await.is_ok() {
+                    part.disarm();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Keep the local file; dropping `part` removes the temporary copy.
+                return Ok(());
+            }
+            Err(e) => return Err(AppError::internal(e)),
+        }
+        if !is_cached_asset(&name) {
             return Ok(());
         }
         let stamp = match tokio::fs::metadata(&target).await {
@@ -573,10 +598,10 @@ impl Inner {
         Ok(())
     }
     /// Remove media files from least-recently-used songs until at most `songs` songs have media.
-    /// Metadata files, local-only songs, recent songs, held songs and the song being fetched are
-    /// never removed. A file is only removed when its size and modification time still match the
-    /// copy this cache stored.
-    async fn evict(&self, library_path: &Path, keep: &str) {
+    /// Metadata files, covers, local-only songs, recent songs, held songs and the song being
+    /// fetched are never removed. A file is only removed when its size and modification time still
+    /// match the copy this cache stored.
+    async fn evict(self: &Arc<Self>, library_path: &Path, keep: &str) {
         let Some(cfg) = self.config() else { return };
         let _one = self.evicting.lock().await;
         let now = crate::util::now_ms();
@@ -613,7 +638,7 @@ impl Inner {
                 let mut existing = Vec::new();
                 let mut newest = 0.0f64;
                 for (name, stamp) in files {
-                    if !valid_name(&name) {
+                    if !valid_name(&name) || !is_cached_asset(&name) {
                         stale.push((id.clone(), name, stamp));
                         continue;
                     }
@@ -681,22 +706,52 @@ impl Inner {
         let victim_files: Vec<(String, Vec<(String, FileStamp)>)> =
             victims.iter().map(|(_, id, files)| (id.clone(), files.clone())).collect();
         let lib = library_path.to_path_buf();
-        let cleared: Vec<(String, String, FileStamp)> = tokio::task::spawn_blocking(move || {
-            let mut cleared = Vec::new();
+        let inner = self.clone();
+        let cleared: bool = tokio::task::spawn_blocking(move || {
+            let mut changed = false;
             for (id, files) in victim_files {
+                #[cfg(test)]
+                {
+                    let hook = inner
+                        .hooks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .before_evict_delete
+                        .clone();
+                    if let Some(f) = hook {
+                        f(&id);
+                    }
+                }
+                // Recheck immediately before deleting, synchronized with `hold()`, `Drop` and
+                // `touch()`, so a hold or use taken after the snapshot above still protects files.
+                let holds = inner.holds.lock().unwrap_or_else(|e| e.into_inner());
+                if holds.get(&id).is_some_and(|n| *n > 0) {
+                    continue;
+                }
+                let mut g = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = crate::util::now_ms();
+                let recent = g
+                    .libraries
+                    .get(&lib)
+                    .and_then(|l| l.last_used.get(&id))
+                    .is_some_and(|last| now - *last < PROTECT_RECENT_MS);
+                if recent {
+                    continue;
+                }
                 let dir = lib.join(&id);
                 if !dir.join("song.json").is_file() {
                     continue;
                 }
+                let mut cleared = Vec::new();
                 for (name, stamp) in files {
-                    if !valid_name(&name) {
+                    if !valid_name(&name) || !is_cached_asset(&name) {
                         continue;
                     }
                     let p = dir.join(&name);
                     let m = match fs::metadata(&p) {
                         Ok(m) => m,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            cleared.push((id.clone(), name, stamp));
+                            cleared.push((name, stamp));
                             continue;
                         }
                         Err(e) => {
@@ -706,43 +761,46 @@ impl Inner {
                     };
                     if !m.is_file() || !stamp.matches(&m) {
                         // Replaced by the pipeline or a reimport: keep the local file.
-                        cleared.push((id.clone(), name, stamp));
+                        cleared.push((name, stamp));
                         continue;
                     }
                     match fs::remove_file(&p) {
-                        Ok(()) => cleared.push((id.clone(), name, stamp)),
+                        Ok(()) => cleared.push((name, stamp)),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            cleared.push((id.clone(), name, stamp))
+                            cleared.push((name, stamp))
                         }
                         Err(e) => {
                             tracing::warn!("media cache: could not remove {}: {e}", p.display());
                         }
                     }
                 }
-            }
-            cleared
-        })
-        .await
-        .unwrap_or_default();
-        {
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(library) = g.libraries.get_mut(library_path) {
-                for (id, name, stamp) in &cleared {
-                    let mut empty = false;
-                    if let Some(files) = library.files.get_mut(id) {
-                        if files.get(name) == Some(stamp) {
-                            files.remove(name);
+                if cleared.is_empty() {
+                    continue;
+                }
+                if let Some(library) = g.libraries.get_mut(&lib) {
+                    for (name, stamp) in cleared {
+                        let mut empty = false;
+                        if let Some(files) = library.files.get_mut(&id) {
+                            if files.get(&name) == Some(&stamp) {
+                                files.remove(&name);
+                            }
+                            empty = files.is_empty();
                         }
-                        empty = files.is_empty();
-                    }
-                    if empty {
-                        library.files.remove(id);
-                        library.last_used.remove(id);
+                        if empty {
+                            library.files.remove(&id);
+                            library.last_used.remove(&id);
+                        }
                     }
                 }
+                changed = true;
             }
+            changed
+        })
+        .await
+        .unwrap_or(false);
+        if cleared || had_stale {
+            self.save_index(library_path).await;
         }
-        self.save_index(library_path).await;
     }
 }
 
@@ -774,6 +832,13 @@ fn valid_name(name: &str) -> bool {
 }
 fn is_metadata(name: &str) -> bool {
     matches!(name, "chart.json" | "f0.json")
+}
+fn is_cover(name: &str) -> bool {
+    matches!(name, "cover.jpg" | "cover.jpeg" | "cover.png" | "cover.webp" | "cover.avif")
+}
+/// Only these files are downloaded into the LRU cache and may be evicted later.
+fn is_cached_asset(name: &str) -> bool {
+    !is_metadata(name) && !is_cover(name)
 }
 fn source_for<'a>(
     cfg: &'a MediaCacheConfig,
@@ -851,6 +916,9 @@ mod tests {
                             "offset_ms": 0, "beats_ms": [], "downbeats_ms": []
                         });
                         return (StatusCode::OK, chart.to_string()).into_response();
+                    }
+                    if name == "cover.jpg" {
+                        return (StatusCode::OK, b"coverart".to_vec()).into_response();
                     }
                     (StatusCode::OK, format!("{id}/{name}")).into_response()
                 }
@@ -1367,6 +1435,145 @@ mod tests {
         assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
         assert!(!huge.join("chart.json").exists());
         assert!(no_part_files(&huge));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn covers_are_fetched_but_never_indexed_or_evicted() {
+        let (source, hits) = remote().await;
+        let lib = library();
+        let cache = MediaCache::new(config(source, 1));
+        fs::remove_file(lib.join("song-0/cover.jpg")).unwrap();
+        let p = cache.ensure(&lib, "song-0", "cover.jpg").await.unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"coverart");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        {
+            let g = cache.inner.state.lock().unwrap();
+            assert!(!g.libraries.get(&lib).unwrap().last_used.contains_key("song-0"));
+        }
+        for id in ["song-0", "song-1"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        cache.inner.evict(&lib, "song-1").await;
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        assert_eq!(fs::read(&p).unwrap(), b"coverart");
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        // A later cover request finds the local file and does not touch the remote or the LRU.
+        let before = hits.load(Ordering::SeqCst);
+        cache.ensure(&lib, "song-0", "cover.jpg").await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        {
+            let g = cache.inner.state.lock().unwrap();
+            assert!(!g.libraries.get(&lib).unwrap().last_used.contains_key("song-0"));
+        }
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cover_entries_in_an_old_index_are_forgotten_not_evicted() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cover = lib.join("song-0/cover.jpg");
+        let stamp = FileStamp::of(&fs::metadata(&cover).unwrap()).unwrap();
+        let index = IndexFile {
+            files: HashMap::from([(
+                "song-0".to_owned(),
+                BTreeMap::from([("cover.jpg".to_owned(), stamp)]),
+            )]),
+        };
+        fs::write(lib.join(INDEX_FILE), serde_json::to_vec(&index).unwrap()).unwrap();
+        let cache = MediaCache::new(config(source, 1));
+        cache.inner.sync_index(&lib).await;
+        cache.inner.evict(&lib, "").await;
+        assert_eq!(fs::read(&cover).unwrap(), b"metadata");
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hold_taken_during_eviction_protects_the_song() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = Arc::new(MediaCache::new(config(source, 1)));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        let held = Arc::new(Mutex::new(None::<MediaCacheHold>));
+        {
+            let (c, h) = (cache.clone(), held.clone());
+            cache.inner.hooks.lock().unwrap().before_evict_delete =
+                Some(Arc::new(move |id: &str| {
+                    if id == "song-0" && h.lock().unwrap().is_none() {
+                        *h.lock().unwrap() = Some(c.hold(id));
+                    }
+                }));
+        }
+        cache.inner.evict(&lib, "song-2").await;
+        assert!(lib.join("song-0/instrumental.flac").exists());
+        assert!(!lib.join("song-1/instrumental.flac").exists());
+        assert!(cached(&cache, &lib).contains_key("song-0"));
+
+        cache.inner.hooks.lock().unwrap().before_evict_delete = None;
+        *held.lock().unwrap() = None;
+        cache.inner.evict(&lib, "song-2").await;
+        assert!(!lib.join("song-0/instrumental.flac").exists());
+        assert!(!cached(&cache, &lib).contains_key("song-0"));
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn touch_during_eviction_keeps_the_song_recent() {
+        let (source, _) = remote().await;
+        let lib = library();
+        let cache = Arc::new(MediaCache::new(config(source, 1)));
+        for id in ["song-0", "song-1", "song-2"] {
+            cache.ensure(&lib, id, "instrumental.flac").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cache.age_all(PROTECT_RECENT_MS + 1000.0);
+        {
+            let c = cache.clone();
+            cache.inner.hooks.lock().unwrap().before_evict_delete =
+                Some(Arc::new(move |id: &str| {
+                    if id == "song-0" {
+                        c.touch(id);
+                    }
+                }));
+        }
+        cache.inner.evict(&lib, "song-2").await;
+        assert!(lib.join("song-0/instrumental.flac").exists());
+        assert!(!lib.join("song-1/instrumental.flac").exists());
+        cache.inner.hooks.lock().unwrap().before_evict_delete = None;
+        fs::remove_dir_all(lib).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_does_not_replace_a_file_created_during_download() {
+        let (source, hits) = remote().await;
+        let lib = library();
+        let cache = Arc::new(MediaCache::new(config(source, 2)));
+        let written = Arc::new(Mutex::new(false));
+        {
+            let w = written.clone();
+            cache.inner.hooks.lock().unwrap().before_install =
+                Some(Arc::new(move |target: &Path| {
+                    if target.file_name().and_then(|n| n.to_str()) == Some("slow.flac") {
+                        fs::write(target, b"local-while-downloading").unwrap();
+                        *w.lock().unwrap() = true;
+                    }
+                }));
+        }
+        let p = cache.ensure(&lib, "song-0", "slow.flac").await.unwrap();
+        assert!(*written.lock().unwrap());
+        assert_eq!(fs::read(&p).unwrap(), b"local-while-downloading");
+        assert!(no_part_files(&lib.join("song-0")));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        cache.inner.hooks.lock().unwrap().before_install = None;
         fs::remove_dir_all(lib).unwrap();
     }
 }
