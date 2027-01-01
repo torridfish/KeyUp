@@ -11,7 +11,7 @@ use crate::{
     library,
     remote_storage::{
         MAX_METADATA_BYTES, PutCondition, RemoteEntry, RemoteStorageConfig, StorageAdapter,
-        StorageCapabilities, active_config, adapter_with_client, client,
+        StorageCapabilities, active_config, adapter_with_client, client, redact_url,
     },
     state::{App, AppState},
     util::{is_id, now_ms, write_atomic},
@@ -23,9 +23,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::UNIX_EPOCH,
 };
+use tokio_util::sync::CancellationToken;
 
 /// How many songs are synced at once.
 const CONCURRENCY: usize = 4;
@@ -184,12 +188,49 @@ pub struct SyncReport {
     pub counts: SyncCounts,
 }
 
-/// Cached capability probe and last sync report, shown by the settings page.
+/// Progress and state of the currently running background sync job.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncJobStatus {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub started_at: f64,
+    #[serde(default)]
+    pub finished_at: Option<f64>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub songs_total: u32,
+    #[serde(default)]
+    pub songs_done: u32,
+    #[serde(default)]
+    pub cancel_requested: bool,
+}
+
+struct JobSlot {
+    id: u64,
+    generation: u64,
+    cancel: CancellationToken,
+    status: SyncJobStatus,
+}
+
+pub(crate) struct JobTicket {
+    pub id: u64,
+    pub generation: u64,
+    pub started_at: f64,
+    pub cancel: CancellationToken,
+}
+
+/// Cached capability probe, last sync report and background job state, shown by the settings page.
 #[derive(Default)]
 pub struct SyncState {
     capabilities: Mutex<Option<StorageCapabilities>>,
     last: Mutex<Option<SyncReport>>,
-    running: tokio::sync::Mutex<()>,
+    job: Mutex<Option<JobSlot>>,
+    /// Bumped whenever settings change or state is reset. Jobs from an older generation cannot
+    /// publish their report or manifest back into the new state.
+    epoch: AtomicU64,
+    next_job: AtomicU64,
 }
 impl SyncState {
     pub fn capabilities(&self) -> Option<StorageCapabilities> {
@@ -204,12 +245,84 @@ impl SyncState {
     pub fn set_last(&self, report: SyncReport) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
     }
+    pub fn job_status(&self) -> Option<SyncJobStatus> {
+        self.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.status.clone())
+    }
+    pub fn cancel(&self) -> bool {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = g.as_mut() {
+            slot.status.cancel_requested = true;
+            slot.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
     pub fn reset(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            slot.status.cancel_requested = true;
+            slot.cancel.cancel();
+        }
         *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    async fn run_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.running.lock().await
+    pub(crate) fn claim(&self, kind: &str) -> ApiResult<JobTicket> {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|s| s.status.running) {
+            return Err(AppError::conflict("a storage sync job is already running"));
+        }
+        let id = self.next_job.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.epoch.load(Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        let started_at = now_ms();
+        let status = SyncJobStatus {
+            kind: kind.to_owned(),
+            started_at,
+            finished_at: None,
+            running: true,
+            songs_total: 0,
+            songs_done: 0,
+            cancel_requested: false,
+        };
+        *g = Some(JobSlot { id, generation, cancel: cancel.clone(), status });
+        Ok(JobTicket { id, generation, started_at, cancel })
+    }
+    pub(crate) fn release(&self, id: u64) {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|s| s.id == id) {
+            *g = None;
+        }
+    }
+    pub(crate) fn set_total(&self, id: u64, total: u32) {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = g.as_mut().filter(|s| s.id == id) {
+            slot.status.songs_total = total;
+        }
+    }
+    pub(crate) fn song_done(&self, id: u64) {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = g.as_mut().filter(|s| s.id == id) {
+            slot.status.songs_done = slot.status.songs_done.saturating_add(1);
+        }
+    }
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) == generation
+    }
+    pub(crate) fn finish(&self, id: u64, report: Option<SyncReport>) {
+        let mut g = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = g.as_ref().filter(|s| s.id == id) else {
+            return;
+        };
+        let generation = slot.generation;
+        // Publish the report before clearing the job slot so observers that see no job always
+        // find its report in the same status snapshot.
+        if self.is_current(generation)
+            && let Some(report) = report
+        {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        }
+        *g = None;
     }
 }
 
@@ -221,6 +334,8 @@ pub struct StorageStatus {
     pub url: String,
     pub capabilities: Option<StorageCapabilities>,
     pub last_sync: Option<SyncReport>,
+    #[serde(default)]
+    pub job: Option<SyncJobStatus>,
 }
 
 fn current_config(app: &App) -> Option<RemoteStorageConfig> {
@@ -234,12 +349,12 @@ pub fn status(app: &App) -> StorageStatus {
         configured: cfg.is_some(),
         enabled: settings.remote_storage.enabled,
         mode: cfg.as_ref().map_or(settings.remote_storage.mode, |c| c.mode),
-        url: cfg
-            .as_ref()
-            .map(|c| c.url.clone())
-            .unwrap_or_else(|| settings.remote_storage.url.trim().trim_end_matches('/').to_owned()),
+        url: cfg.as_ref().map(|c| redact_url(&c.url)).unwrap_or_else(|| {
+            redact_url(settings.remote_storage.url.trim().trim_end_matches('/'))
+        }),
         capabilities: app.storage_sync.capabilities(),
         last_sync: app.storage_sync.last(),
+        job: app.storage_sync.job_status(),
     }
 }
 
@@ -381,7 +496,14 @@ fn valid_name(name: &str) -> bool {
 
 fn validate_metadata(name: &str, bytes: &[u8], id: &str) -> bool {
     match name {
-        "song.json" => serde_json::from_slice::<Song>(bytes).is_ok_and(|s| s.id == id),
+        "song.json" => serde_json::from_slice::<Song>(bytes).is_ok_and(|s| {
+            s.id == id
+                && s.stems
+                    .values()
+                    .chain(s.video.iter())
+                    .chain(s.cover.iter())
+                    .all(|a| valid_name(&a.path))
+        }),
         "chart.json" => serde_json::from_slice::<Chart>(bytes).is_ok(),
         "f0.json" => serde_json::from_slice::<F0Track>(bytes).is_ok(),
         _ => true,
@@ -603,6 +725,7 @@ async fn process_song(
     id: String,
     mode: Mode,
     baseline: BTreeMap<String, Baseline>,
+    cancel: CancellationToken,
 ) -> SongOutcome {
     let mut outcome = SongOutcome::new(id.clone());
     let dir = lib.join(&id);
@@ -619,8 +742,13 @@ async fn process_song(
     };
     let mut dir_ready = false;
     let mut downloaded_song = false;
+    let mut pending_song_upload: Option<PutCondition> = None;
+    let mut remote_song_deleted = false;
 
     for name in METADATA_FILES {
+        if cancel.is_cancelled() {
+            break;
+        }
         let local_path = dir.join(name);
         let local = local_stamp(&local_path).await;
         let remote = match remote_file(&adapter, &listed_map, &id, name).await {
@@ -634,37 +762,60 @@ async fn process_song(
 
         match (local.clone(), remote.clone()) {
             (Some(local), None) => {
-                // Local file is missing remotely.
-                if mode.uploads() {
-                    match upload_metadata(
-                        &adapter,
-                        &lib,
-                        &mut outcome,
-                        &id,
+                if baseline.get(name).is_some() && mode != Mode::UploadOnly {
+                    // The file existed on both sides at the last sync and is gone remotely now:
+                    // do not silently recreate a deleted file or song.
+                    if name == "song.json" {
+                        remote_song_deleted = true;
+                    }
+                    outcome.conflict(
                         name,
-                        &mut dir_ready,
-                        put_condition(None),
-                    )
-                    .await
-                    {
-                        Ok(()) => {}
-                        Err(e) if e.0.code == ErrorCode::Conflict => {
-                            outcome.conflict(
-                                name,
-                                "remote file appeared while uploading",
-                                Some(local),
-                                None,
-                            );
+                        "deleted on the remote since the last sync",
+                        Some(local),
+                        None,
+                    );
+                } else if mode.uploads() {
+                    if name == "song.json" {
+                        // Media must be in place before song.json advertises it.
+                        pending_song_upload = Some(put_condition(None));
+                    } else {
+                        match upload_metadata(
+                            &adapter,
+                            &lib,
+                            &mut outcome,
+                            &id,
+                            name,
+                            &mut dir_ready,
+                            put_condition(None),
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(e) if e.0.code == ErrorCode::Conflict => {
+                                outcome.conflict(
+                                    name,
+                                    "remote file appeared while uploading",
+                                    Some(local),
+                                    None,
+                                );
+                            }
+                            Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                         }
-                        Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                     }
                 } else {
                     outcome.result.skipped.push(name.to_owned());
                 }
             }
             (None, Some(remote)) => {
-                // Remote file is missing locally.
-                if mode.downloads() {
+                if baseline.get(name).is_some() && mode.downloads() {
+                    // Locally deleted after a previous sync: report instead of resurrecting it.
+                    outcome.conflict(
+                        name,
+                        "deleted locally since the last sync",
+                        None,
+                        Some(&remote),
+                    );
+                } else if mode.downloads() {
                     match download_metadata(
                         &app,
                         &adapter,
@@ -722,29 +873,43 @@ async fn process_song(
                     Some(b) => b,
                     None => {
                         // The file disappeared between listing and fetching.
-                        if mode.uploads() {
-                            match upload_metadata(
-                                &adapter,
-                                &lib,
-                                &mut outcome,
-                                &id,
+                        if base.is_some() && mode != Mode::UploadOnly {
+                            if name == "song.json" {
+                                remote_song_deleted = true;
+                            }
+                            outcome.conflict(
                                 name,
-                                &mut dir_ready,
-                                PutCondition::Create,
-                            )
-                            .await
-                            {
-                                Ok(()) => {}
-                                Err(e) if e.0.code == ErrorCode::Conflict => {
-                                    outcome.conflict(
-                                        name,
-                                        "remote file appeared while uploading",
-                                        Some(local),
-                                        None,
-                                    );
-                                }
-                                Err(e) => {
-                                    outcome.error(Some(name), format!("upload failed: {e}"));
+                                "deleted on the remote since the last sync",
+                                Some(local),
+                                None,
+                            );
+                        } else if mode.uploads() {
+                            if name == "song.json" {
+                                pending_song_upload = Some(PutCondition::Create);
+                            } else {
+                                match upload_metadata(
+                                    &adapter,
+                                    &lib,
+                                    &mut outcome,
+                                    &id,
+                                    name,
+                                    &mut dir_ready,
+                                    PutCondition::Create,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {}
+                                    Err(e) if e.0.code == ErrorCode::Conflict => {
+                                        outcome.conflict(
+                                            name,
+                                            "remote file appeared while uploading",
+                                            Some(local),
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        outcome.error(Some(name), format!("upload failed: {e}"));
+                                    }
                                 }
                             }
                         } else {
@@ -873,27 +1038,31 @@ async fn process_song(
                         Err(e) => outcome.error(Some(name), format!("download failed: {e}")),
                     }
                 } else if should_upload {
-                    match upload_metadata(
-                        &adapter,
-                        &lib,
-                        &mut outcome,
-                        &id,
-                        name,
-                        &mut dir_ready,
-                        put_condition(Some(&remote)),
-                    )
-                    .await
-                    {
-                        Ok(()) => {}
-                        Err(e) if e.0.code == ErrorCode::Conflict => {
-                            outcome.conflict(
-                                name,
-                                "remote file changed while uploading",
-                                Some(local),
-                                Some(&remote),
-                            );
+                    if name == "song.json" {
+                        pending_song_upload = Some(put_condition(Some(&remote)));
+                    } else {
+                        match upload_metadata(
+                            &adapter,
+                            &lib,
+                            &mut outcome,
+                            &id,
+                            name,
+                            &mut dir_ready,
+                            put_condition(Some(&remote)),
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(e) if e.0.code == ErrorCode::Conflict => {
+                                outcome.conflict(
+                                    name,
+                                    "remote file changed while uploading",
+                                    Some(local),
+                                    Some(&remote),
+                                );
+                            }
+                            Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                         }
-                        Err(e) => outcome.error(Some(name), format!("upload failed: {e}")),
                     }
                 } else {
                     outcome.result.skipped.push(name.to_owned());
@@ -905,7 +1074,7 @@ async fn process_song(
         }
     }
 
-    if mode.uploads() {
+    if mode.uploads() && !remote_song_deleted {
         let song_path = dir.join("song.json");
         let song = {
             let song_path = song_path.clone();
@@ -931,10 +1100,17 @@ async fn process_song(
                 }
             }
             for name in names {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let local_path = dir.join(&name);
-                if !tokio::fs::metadata(&local_path).await.is_ok_and(|m| m.is_file()) {
+                let Ok(meta) = tokio::fs::metadata(&local_path).await else {
+                    continue;
+                };
+                if !meta.is_file() {
                     continue;
                 }
+                let local_bytes = meta.len();
                 let remote = match remote_file(&adapter, &listed_map, &id, &name).await {
                     Ok(r) => r,
                     Err(e) => {
@@ -943,19 +1119,29 @@ async fn process_song(
                         continue;
                     }
                 };
-                if remote.is_some() {
+                if let Some(entry) = &remote
+                    && entry.bytes == Some(local_bytes)
+                {
                     outcome.result.skipped.push(name);
                     continue;
                 }
+                // Missing, truncated by an interrupted PUT, or replaced locally: upload the local
+                // media again. Install it through a temporary name and MOVE so a client never
+                // observes a partial file under the final name.
                 if let Err(e) = ensure_remote_dir(&adapter, &id, &mut dir_ready).await {
                     outcome.error(Some(&name), format!("could not create the remote folder: {e}"));
                     continue;
                 }
-                match adapter
-                    .put_file(&format!("{id}/{name}"), &local_path, PutCondition::Create)
-                    .await
-                {
-                    Ok(()) => outcome.result.uploaded.push(name),
+                let dest = format!("{id}/{name}");
+                let tmp = format!(
+                    "{id}/.{name}.{}.tmp",
+                    crate::util::hex(&crate::util::random_bytes::<6>())
+                );
+                match adapter.put_file(&tmp, &local_path, PutCondition::Create).await {
+                    Ok(()) => match adapter.move_file(&tmp, &dest).await {
+                        Ok(()) => outcome.result.uploaded.push(name),
+                        Err(e) => outcome.error(Some(&name), format!("upload failed: {e}")),
+                    },
                     Err(e) if e.0.code == ErrorCode::Conflict => {
                         let local = local_stamp(&local_path).await;
                         outcome.conflict(
@@ -971,6 +1157,35 @@ async fn process_song(
         }
     }
 
+    if let Some(condition) = pending_song_upload
+        && mode.uploads()
+        && !cancel.is_cancelled()
+    {
+        match upload_metadata(
+            &adapter,
+            &lib,
+            &mut outcome,
+            &id,
+            "song.json",
+            &mut dir_ready,
+            condition,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) if e.0.code == ErrorCode::Conflict => {
+                let local = local_stamp(&lib.join(&id).join("song.json")).await;
+                outcome.conflict(
+                    "song.json",
+                    "remote file changed while uploading",
+                    local,
+                    None,
+                );
+            }
+            Err(e) => outcome.error(Some("song.json"), format!("upload failed: {e}")),
+        }
+    }
+
     if downloaded_song {
         if let Err(e) = library::reindex(&app.db, &lib, &id).await {
             outcome.error(Some("song.json"), format!("could not update the library index: {e}"));
@@ -979,32 +1194,43 @@ async fn process_song(
     outcome
 }
 
-async fn run(
-    app: &AppState,
+async fn save_manifest(manifest: &Manifest, lib: &Path) -> ApiResult<()> {
+    let manifest = manifest.clone();
+    let lib = lib.to_path_buf();
+    tokio::task::spawn_blocking(move || manifest.save(&lib)).await.map_err(AppError::internal)?
+}
+
+async fn run_background(
+    app: Arc<App>,
     mode: Mode,
-    kind: &str,
-    extra_ids: Option<Vec<String>>,
-) -> ApiResult<SyncReport> {
-    let _guard = app.storage_sync.run_guard().await;
-    let started = now_ms();
-    let (cfg, adapter) = if mode == Mode::Prefetch {
-        require_readable(app)?
-    } else {
-        let adapter = require_writable(app).await?;
-        let cfg = current_config(app)
-            .ok_or_else(|| AppError::invalid("remote storage is not configured"))?;
-        (cfg, adapter)
-    };
-    let remote_id = remote_identity(&cfg);
-    let lib = app.library();
-    if !lib.is_dir() {
-        return Err(AppError::invalid("library folder is not available"));
+    kind: String,
+    cfg: RemoteStorageConfig,
+    adapter: Arc<dyn StorageAdapter>,
+    lib: PathBuf,
+    ticket: JobTicket,
+) {
+    let started = ticket.started_at;
+    let generation = ticket.generation;
+    let job_id = ticket.id;
+    let cancel = ticket.cancel.clone();
+    if cancel.is_cancelled() || !app.storage_sync.is_current(generation) {
+        app.storage_sync.finish(job_id, None);
+        return;
     }
 
+    let remote_id = remote_identity(&cfg);
+    let mut manifest = {
+        let lib = lib.clone();
+        let remote_id = remote_id.clone();
+        match tokio::task::spawn_blocking(move || Manifest::load(&lib, &remote_id)).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("remote sync manifest: {e}");
+                Manifest::default()
+            }
+        }
+    };
     let mut song_ids: BTreeSet<String> = local_song_ids(&lib).await.into_iter().collect();
-    if let Some(extra) = extra_ids {
-        song_ids.extend(extra.into_iter().filter(|id| is_id(id)));
-    }
     let mut root_error = None;
     if mode != Mode::UploadOnly {
         match remote_song_ids(&adapter).await {
@@ -1018,14 +1244,7 @@ async fn run(
             }
         }
     }
-
-    let mut manifest = {
-        let lib = lib.clone();
-        let remote_id = remote_id.clone();
-        tokio::task::spawn_blocking(move || Manifest::load(&lib, &remote_id))
-            .await
-            .map_err(AppError::internal)?
-    };
+    app.storage_sync.set_total(job_id, song_ids.len() as u32);
 
     let jobs: Vec<(String, BTreeMap<String, Baseline>)> = song_ids
         .into_iter()
@@ -1035,44 +1254,70 @@ async fn run(
         })
         .collect();
 
-    let outcomes: Vec<SongOutcome> = stream::iter(jobs.into_iter().map(|(id, base)| {
+    let mut stream = stream::iter(jobs.into_iter().map(|(id, base)| {
         let app = app.clone();
         let adapter = adapter.clone();
         let lib = lib.clone();
-        async move { process_song(app, adapter, lib, id, mode, base).await }
+        let cancel = cancel.clone();
+        async move {
+            if cancel.is_cancelled() || !app.storage_sync.is_current(generation) {
+                return None;
+            }
+            let song_cancel = cancel.clone();
+            let shutdown = app.shutdown.clone();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                _ = shutdown.cancelled() => None,
+                out = process_song(app, adapter, lib, id, mode, base, song_cancel) => Some(out),
+            }
+        }
     }))
-    .buffer_unordered(CONCURRENCY)
-    .collect()
-    .await;
+    .buffer_unordered(CONCURRENCY);
 
-    let mut outcomes_sorted = outcomes;
-    outcomes_sorted.sort_by(|a, b| a.result.song_id.cmp(&b.result.song_id));
-
-    let mut report = SyncReport {
-        kind: kind.to_owned(),
-        started_at: started,
-        finished_at: now_ms(),
-        ..Default::default()
-    };
+    let mut report =
+        SyncReport { kind, started_at: started, finished_at: now_ms(), ..Default::default() };
     if let Some(e) = root_error {
         report.errors.push(e);
     }
-    let mut manifest_changed = false;
-    for outcome in outcomes_sorted {
+    let mut stale_generation = false;
+    while let Some(next) = stream.next().await {
+        if !app.storage_sync.is_current(generation) {
+            stale_generation = true;
+            break;
+        }
+        let Some(outcome) = next else {
+            if cancel.is_cancelled() {
+                break;
+            }
+            continue;
+        };
+        if !app.storage_sync.is_current(generation) {
+            stale_generation = true;
+            break;
+        }
         let id = outcome.result.song_id.clone();
         if !outcome.updates.is_empty() {
-            manifest_changed = true;
-        }
-        if !outcome.updates.is_empty() {
-            let entry = manifest.files.entry(id.clone()).or_default();
+            let entry = manifest.files.entry(id).or_default();
             for (name, base) in outcome.updates {
                 entry.insert(name, base);
+            }
+            // Save after every song so a disconnect, cancellation, or crash keeps the work and
+            // baseline that already completed.
+            if let Err(e) = save_manifest(&manifest, &lib).await {
+                tracing::warn!("save remote sync manifest: {e}");
             }
         }
         report.conflicts.extend(outcome.conflict_details);
         report.errors.extend(outcome.errors);
         report.songs.push(outcome.result);
+        app.storage_sync.song_done(job_id);
+        if cancel.is_cancelled() {
+            break;
+        }
     }
+    drop(stream);
+
     report.songs.sort_by(|a, b| a.song_id.cmp(&b.song_id));
     report.conflicts.sort_by(|a, b| a.song_id.cmp(&b.song_id).then_with(|| a.file.cmp(&b.file)));
     report.errors.sort_by(|a, b| {
@@ -1090,34 +1335,155 @@ async fn run(
         errors: report.errors.len() as u32,
     };
     report.finished_at = now_ms();
-    if manifest_changed {
-        let manifest_clone = manifest.clone();
-        let lib_clone = lib.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || manifest_clone.save(&lib_clone))
-            .await
-            .map_err(AppError::internal)
-            .and_then(|r| r)
-        {
-            tracing::warn!("save remote sync manifest: {e}");
-        }
-    }
-    app.storage_sync.set_last(report.clone());
-    Ok(report)
+    let published = if stale_generation { None } else { Some(report) };
+    app.storage_sync.finish(job_id, published);
 }
 
-/// Download missing or newer metadata into the local library folder.
-pub async fn prefetch(app: &AppState) -> ApiResult<SyncReport> {
-    run(app, Mode::Prefetch, "prefetch", None).await
+async fn start_job(app: &AppState, mode: Mode, kind: &str) -> ApiResult<SyncJobStatus> {
+    let ticket = app.storage_sync.claim(kind)?;
+    let prepared = async {
+        let (cfg, adapter) = if mode == Mode::Prefetch {
+            require_readable(app)?
+        } else {
+            let adapter = require_writable(app).await?;
+            let cfg = current_config(app)
+                .ok_or_else(|| AppError::invalid("remote storage is not configured"))?;
+            (cfg, adapter)
+        };
+        let lib = app.library();
+        if !library::available(&lib) {
+            return Err(AppError::invalid("library folder is not available"));
+        }
+        Ok((cfg, adapter, lib))
+    }
+    .await;
+    match prepared {
+        Ok((cfg, adapter, lib)) => {
+            let status = app.storage_sync.job_status().unwrap_or_else(|| SyncJobStatus {
+                kind: kind.to_owned(),
+                started_at: now_ms(),
+                running: true,
+                ..Default::default()
+            });
+            let app_bg = app.clone();
+            let kind_owned = kind.to_owned();
+            app.tasks.clone().spawn(async move {
+                run_background(app_bg, mode, kind_owned, cfg, adapter, lib, ticket).await;
+            });
+            Ok(status)
+        }
+        Err(e) => {
+            app.storage_sync.release(ticket.id);
+            Err(e)
+        }
+    }
+}
+
+/// Download missing or newer metadata into the local library folder in the background.
+pub async fn prefetch(app: &AppState) -> ApiResult<SyncJobStatus> {
+    start_job(app, Mode::Prefetch, "prefetch").await
 }
 
 /// Two-way sync: metadata in both directions and upload local media missing on the remote.
-pub async fn sync(app: &AppState) -> ApiResult<SyncReport> {
-    run(app, Mode::Sync, "sync", None).await
+pub async fn sync(app: &AppState) -> ApiResult<SyncJobStatus> {
+    start_job(app, Mode::Sync, "sync").await
 }
 
 /// Upload local metadata and media files that are missing on the remote, without downloading.
-pub async fn upload_missing(app: &AppState) -> ApiResult<SyncReport> {
-    run(app, Mode::UploadOnly, "upload", None).await
+pub async fn upload_missing(app: &AppState) -> ApiResult<SyncJobStatus> {
+    start_job(app, Mode::UploadOnly, "upload").await
+}
+
+/// Resolve one metadata conflict by keeping the local copy (uploading it) or the remote copy
+/// (downloading it). The manifest and cached report are updated so the conflict does not recur.
+pub async fn resolve_conflict(
+    app: &AppState,
+    song_id: &str,
+    file: &str,
+    keep_local: bool,
+) -> ApiResult<()> {
+    if !is_id(song_id) || !valid_name(file) || !METADATA_FILES.contains(&file) {
+        return Err(AppError::invalid("unknown metadata file"));
+    }
+    let lib = app.library();
+    if !library::available(&lib) {
+        return Err(AppError::invalid("library folder is not available"));
+    }
+    let adapter = if keep_local { require_writable(app).await? } else { require_readable(app)?.1 };
+    let mut outcome = SongOutcome::new(song_id.to_owned());
+    let mut dir_ready = false;
+    if keep_local {
+        let path = format!("{song_id}/{file}");
+        let remote = adapter.stat(&path).await?;
+        upload_metadata(
+            &adapter,
+            &lib,
+            &mut outcome,
+            song_id,
+            file,
+            &mut dir_ready,
+            put_condition(remote.as_ref()),
+        )
+        .await?;
+    } else {
+        let path = format!("{song_id}/{file}");
+        let remote =
+            adapter.stat(&path).await?.ok_or_else(|| AppError::not_found("remote file"))?;
+        let expected_local = local_stamp(&lib.join(song_id).join(file)).await;
+        let downloaded = download_metadata(
+            &app,
+            &adapter,
+            &lib,
+            &mut outcome,
+            song_id,
+            file,
+            &remote,
+            expected_local,
+        )
+        .await?;
+        match downloaded {
+            MetadataDownload::Downloaded => {}
+            MetadataDownload::Missing => return Err(AppError::not_found("remote file")),
+            MetadataDownload::LocalChanged => {
+                return Err(AppError::conflict("local file changed while downloading"));
+            }
+        }
+        if file == "song.json"
+            && let Err(e) = library::reindex(&app.db, &lib, song_id).await
+        {
+            return Err(AppError::internal(e));
+        }
+    }
+    if !outcome.updates.is_empty() {
+        let remote_id = current_config(app)
+            .map(|cfg| remote_identity(&cfg))
+            .ok_or_else(|| AppError::invalid("remote storage is not configured"))?;
+        let mut manifest = {
+            let lib = lib.clone();
+            tokio::task::spawn_blocking(move || Manifest::load(&lib, &remote_id))
+                .await
+                .map_err(AppError::internal)?
+        };
+        let entry = manifest.files.entry(song_id.to_owned()).or_default();
+        for (name, base) in outcome.updates {
+            entry.insert(name, base);
+        }
+        save_manifest(&manifest, &lib).await?;
+    }
+    if let Some(mut report) = app.storage_sync.last() {
+        let before = report.conflicts.len();
+        report.conflicts.retain(|c| !(c.song_id == song_id && c.file == file));
+        if report.conflicts.len() != before {
+            for song in &mut report.songs {
+                if song.song_id == song_id {
+                    song.conflicts.retain(|f| f != file);
+                }
+            }
+            report.counts.conflicts = report.songs.iter().map(|s| s.conflicts.len() as u32).sum();
+            app.storage_sync.set_last(report);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1289,5 +1655,12 @@ mod tests {
         assert!(validate_metadata("song.json", &bytes, "song-0"));
         assert!(!validate_metadata("song.json", &bytes, "song-1"));
         assert!(!validate_metadata("chart.json", b"{}", "song-0"));
+        let mut bad = serde_json::to_value(&song).unwrap();
+        bad["stems"] = serde_json::json!({
+            "instrumental": {"path": "../escape.flac", "mime": "audio/flac", "bytes": 1.0, "gain_db": 0.0}
+        });
+        let bad: Song = serde_json::from_value(bad).unwrap();
+        let bad = serde_json::to_vec(&bad).unwrap();
+        assert!(!validate_metadata("song.json", &bad, "song-0"));
     }
 }

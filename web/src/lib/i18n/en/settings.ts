@@ -1421,6 +1421,10 @@ export default {
     song_uploaded: 'uploaded: {files}',
     song_conflicts: 'conflicts: {files}',
     song_errors: 'errors: {files}',
+    running: 'Running {done} / {total}',
+    cancel: 'Cancel',
+    keep_local: 'Keep local',
+    keep_remote: 'Keep remote',
   },
   backup: {
     title: 'Backup and restore',

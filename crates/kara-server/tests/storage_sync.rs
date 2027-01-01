@@ -21,6 +21,8 @@ struct DavState {
     files: BTreeMap<String, DavFile>,
     dirs: HashSet<String>,
     auth_seen: Vec<String>,
+    ops: Vec<String>,
+    delay_ms: u64,
 }
 impl DavState {
     fn put(&mut self, path: &str, bytes: Vec<u8>, modified_ms: f64) {
@@ -36,16 +38,6 @@ impl DavState {
             self.dirs.insert(prefix.clone());
         }
         self.files.insert(path, DavFile { bytes, modified_ms });
-    }
-    fn mkdir(&mut self, path: &str) {
-        let mut prefix = String::new();
-        for p in path.trim_matches('/').split('/').filter(|p| !p.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(p);
-            self.dirs.insert(prefix.clone());
-        }
     }
 }
 
@@ -164,6 +156,12 @@ impl DavMock {
                             s.auth_seen.push(a.to_str().unwrap_or("").to_string());
                         }
                     }
+                    if method_s != "OPTIONS" {
+                        let delay = state.lock().unwrap().delay_ms;
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                    }
                     if let Some(expected) = expected.as_deref() {
                         let got = headers
                             .get(header::AUTHORIZATION)
@@ -185,7 +183,12 @@ impl DavMock {
                             if !writable {
                                 return (StatusCode::FORBIDDEN, "").into_response();
                             }
-                            state.lock().unwrap().mkdir(&path);
+                            state
+                                .lock()
+                                .unwrap()
+                                .dirs
+                                .insert(path.trim_end_matches('/').to_string());
+                            state.lock().unwrap().ops.push(format!("MKCOL {path}"));
                             (StatusCode::CREATED, "").into_response()
                         }
                         "PUT" => {
@@ -218,7 +221,11 @@ impl DavMock {
                             let now =
                                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
                                     as f64;
-                            state.lock().unwrap().put(&path, body.to_vec(), now);
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.put(&path, body.to_vec(), now);
+                                s.ops.push(format!("PUT {path}"));
+                            }
                             let tag = format!("\"{}\"", etag_of(&path, len));
                             (
                                 StatusCode::CREATED,
@@ -233,6 +240,26 @@ impl DavMock {
                             }
                             state.lock().unwrap().files.remove(&path);
                             (StatusCode::NO_CONTENT, "").into_response()
+                        }
+                        "MOVE" => {
+                            if !writable {
+                                return (StatusCode::FORBIDDEN, "").into_response();
+                            }
+                            let dest = headers
+                                .get("destination")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<reqwest::Url>().ok())
+                                .map(|u| u.path().trim_matches('/').to_string());
+                            let Some(dest) = dest else {
+                                return (StatusCode::BAD_REQUEST, "").into_response();
+                            };
+                            let mut s = state.lock().unwrap();
+                            let Some(file) = s.files.remove(&path) else {
+                                return (StatusCode::NOT_FOUND, "").into_response();
+                            };
+                            s.put(&dest, file.bytes, file.modified_ms);
+                            s.ops.push(format!("MOVE {path}->{dest}"));
+                            (StatusCode::CREATED, "").into_response()
                         }
                         "GET" => {
                             let Some(file) = state.lock().unwrap().files.get(&path).cloned() else {
@@ -375,6 +402,12 @@ impl DavMock {
             .unwrap()
             .insert(path.trim_matches('/').to_owned(), DavFile { bytes, modified_ms });
     }
+    fn ops(&self) -> Vec<String> {
+        self.state.lock().unwrap().ops.clone()
+    }
+    fn set_delay(&self, ms: u64) {
+        self.state.lock().unwrap().delay_ms = ms;
+    }
 }
 
 fn set_mtime(path: &std::path::Path, ms: u64) {
@@ -391,6 +424,30 @@ async fn patch_remote(s: &Server, owner: &str, body: Value) -> Value {
         s.call(Method::PATCH, "/settings", Some(owner), json!({"remote_storage": body})).await;
     assert_eq!(st, 200, "{saved}");
     saved
+}
+
+async fn run_storage_job(s: &Server, owner: &str, path: &str) -> Value {
+    let (st, started) = s.post(path, Some(owner), json!({})).await;
+    assert_eq!(st, 202, "start {path}: {started}");
+    wait_storage_job(s, owner, &started).await
+}
+
+async fn wait_storage_job(s: &Server, owner: &str, started: &Value) -> Value {
+    let started_at = started["started_at"].as_f64().unwrap_or(0.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, status) = s.get("/storage/status", Some(owner)).await;
+        assert_eq!(st, 200, "{status}");
+        if status["job"].is_null()
+            && status["last_sync"].as_object().is_some_and(|r| {
+                (r["started_at"].as_f64().unwrap_or(-1.0) - started_at).abs() < 0.001
+            })
+        {
+            return status["last_sync"].clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "job timed out: {status}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 }
 
 /// Plain HTTP storage stays read-only: prefetch downloads missing metadata, probe reports the
@@ -416,6 +473,9 @@ async fn http_remote_storage_prefetch_and_read_only_probe() {
             async move {
                 use axum::http::StatusCode;
                 use axum::response::IntoResponse;
+                if method == axum::http::Method::OPTIONS {
+                    return (StatusCode::NO_CONTENT, "").into_response();
+                }
                 if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
                     return (StatusCode::NOT_FOUND, "").into_response();
                 }
@@ -454,16 +514,15 @@ async fn http_remote_storage_prefetch_and_read_only_probe() {
         (Some(true), Some(true), Some(false), Some(false), Some("http"))
     );
 
-    let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
-    assert_eq!(report["kind"], "prefetch");
+    let prefetched = run_storage_job(&s, &o, "/storage/prefetch").await;
+    assert_eq!(prefetched["kind"], "prefetch");
     assert_eq!(read(&lib.join("song-0/chart.json")), chart0);
     assert_eq!(read(&lib.join("song-0/f0.json")), f00);
     let song0 =
-        report["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
+        prefetched["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
     assert!(song0["downloaded"].as_array().unwrap().iter().any(|f| f == "chart.json"));
     assert!(song0["downloaded"].as_array().unwrap().iter().any(|f| f == "f0.json"));
-    assert_eq!(report["counts"]["downloaded"], 2);
+    assert_eq!(prefetched["counts"]["downloaded"], 2);
 
     let (st, _) = s.post("/storage/sync", Some(&o), json!({})).await;
     assert_eq!(st, 403);
@@ -561,8 +620,7 @@ async fn webdav_prefetch_sync_upload_and_conflicts() {
     );
 
     // Prefetch: downloads newer remote metadata and remote-only metadata, creates the song.
-    let (st, prefetched) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{prefetched}");
+    let prefetched = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert_eq!(read(&lib.join("song-0/chart.json")), remote_chart0);
     assert!(lib.join("remote-1/song.json").is_file());
     assert!(lib.join("remote-1/chart.json").is_file());
@@ -591,8 +649,7 @@ async fn webdav_prefetch_sync_upload_and_conflicts() {
     );
 
     // Sync: local-newer/missing metadata and missing media upload, conflict stays untouched.
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert_eq!(report["kind"], "sync");
     let song0 =
         report["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
@@ -628,16 +685,14 @@ async fn webdav_prefetch_sync_upload_and_conflicts() {
     );
 
     // A second sync has nothing left to transfer (the unresolved conflict is still reported).
-    let (st, again) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{again}");
+    let again = run_storage_job(&s, &o, "/storage/sync").await;
     assert_eq!(again["counts"]["uploaded"], 0, "{again}");
     assert_eq!(again["counts"]["downloaded"], 0, "{again}");
     assert_eq!(again["counts"]["conflicts"], 1);
 
     // Upload missing: restore a deleted remote file without downloading anything.
     dav.remove("song-0/f0.json");
-    let (st, upload) = s.post("/storage/upload", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{upload}");
+    let upload = run_storage_job(&s, &o, "/storage/upload").await;
     assert_eq!(upload["kind"], "upload");
     let song0 =
         upload["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
@@ -743,6 +798,243 @@ async fn webdav_settings_persist_and_secrets_stay_hidden() {
     s2.stop().await;
 }
 
+
+/// WebDAV repairs truncated or replaced local media with a temp PUT + MOVE, and uploads media
+/// before song.json so other clients never see metadata pointing at missing files.
+#[tokio::test]
+async fn webdav_repairs_media_atomically_and_uploads_it_before_song_json() {
+    let dav = DavMock::start(true, Some("Basic YWxpY2U6c2VjcmV0".into())).await;
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    let lib = s.dir.join("library");
+    let instrumental0 = read(&lib.join("song-0/instrumental.flac"));
+    // Remote has a truncated media file and no song.json yet.
+    dav.put("song-0/instrumental.flac", b"partial".to_vec(), 1_700_000_000_000.0);
+    patch_remote(
+        &s,
+        &o,
+        json!({
+            "enabled": true,
+            "url": dav.url,
+            "mode": "webdav",
+            "username": "alice",
+            "password": "secret",
+            "cache_songs": 2
+        }),
+    )
+    .await;
+
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
+    let song0 =
+        report["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
+    assert!(song0["uploaded"].as_array().unwrap().iter().any(|f| f == "instrumental.flac"));
+    assert!(song0["uploaded"].as_array().unwrap().iter().any(|f| f == "song.json"));
+    assert_eq!(dav.get("song-0/instrumental.flac").unwrap(), instrumental0);
+    let ops = dav.ops();
+    let media_idx = ops
+        .iter()
+        .position(|op| {
+            op == "MOVE song-0/.instrumental.flac.tmp->song-0/instrumental.flac"
+                || (op.starts_with("MOVE song-0/.")
+                    && op.ends_with(".tmp->song-0/instrumental.flac"))
+        })
+        .unwrap_or_else(|| panic!("no atomic media move in ops: {ops:?}"));
+    let song_idx = ops
+        .iter()
+        .position(|op| op == "PUT song-0/song.json")
+        .unwrap_or_else(|| panic!("no song.json upload in ops: {ops:?}"));
+    assert!(media_idx < song_idx, "media must be uploaded before song.json: {ops:?}");
+    assert!(
+        dav.state.lock().unwrap().files.keys().all(|k| !k.contains(".tmp")),
+        "temporary upload file was not moved away: {:?}",
+        dav.state.lock().unwrap().files.keys().collect::<Vec<_>>()
+    );
+
+    // Replacing local media uploads the new content over the old remote size.
+    let replacement: Vec<u8> = (0..120_000u32).map(|x| (x % 239) as u8).collect();
+    std::fs::write(lib.join("song-0/instrumental.flac"), &replacement).unwrap();
+    set_mtime(&lib.join("song-0/instrumental.flac"), 1_700_000_300_000);
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
+    let song0 =
+        report["songs"].as_array().unwrap().iter().find(|x| x["song_id"] == "song-0").unwrap();
+    assert!(
+        song0["uploaded"].as_array().unwrap().iter().any(|f| f == "instrumental.flac"),
+        "{song0}"
+    );
+    assert_eq!(dav.get("song-0/instrumental.flac").unwrap(), replacement);
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    s.stop().await;
+}
+
+/// Background sync jobs reject concurrent starts with 409, can be cancelled, and a settings
+/// change discards the old job's report instead of restoring it after reset.
+#[tokio::test]
+async fn storage_jobs_run_in_background_cancel_and_ignore_stale_reports() {
+    let dav = DavMock::start(true, Some("Basic YWxpY2U6c2VjcmV0".into())).await;
+    dav.set_delay(60);
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    patch_remote(
+        &s,
+        &o,
+        json!({
+            "enabled": true,
+            "url": dav.url,
+            "mode": "webdav",
+            "username": "alice",
+            "password": "secret",
+            "cache_songs": 2
+        }),
+    )
+    .await;
+
+    let (st, started) = s.post("/storage/prefetch", Some(&o), json!({})).await;
+    assert_eq!(st, 202, "{started}");
+    assert_eq!(started["running"], true);
+    let (st, conflict) = s.post("/storage/prefetch", Some(&o), json!({})).await;
+    assert_eq!(st, 409, "{conflict}");
+    let (st, _) = s.post("/storage/sync", Some(&o), json!({})).await;
+    assert_eq!(st, 409);
+
+    let (st, _) = s.call(Method::DELETE, "/storage/job", Some(&o), json!({})).await;
+    assert_eq!(st, 204);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, status) = s.get("/storage/status", Some(&o)).await;
+        assert_eq!(st, 200);
+        if status["job"].is_null() {
+            assert!(status["last_sync"].is_object() || status["last_sync"].is_null());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "cancel did not finish: {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A settings change resets state and cancels the running job; its late report must not return.
+    let (st, started) = s.post("/storage/prefetch", Some(&o), json!({})).await;
+    assert_eq!(st, 202, "{started}");
+    patch_remote(&s, &o, json!({"cache_songs": 3})).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, status) = s.get("/storage/status", Some(&o)).await;
+        assert_eq!(st, 200);
+        if status["job"].is_null() {
+            assert!(status["last_sync"].is_null(), "outdated report restored: {status}");
+            assert!(status["capabilities"].is_null(), "outdated capabilities restored: {status}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "stale job did not finish: {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    s.stop().await;
+}
+
+/// Deletions after a baseline are reported as conflicts instead of silently resurrecting a
+/// deleted local or remote file.
+#[tokio::test]
+async fn webdav_sync_reports_deletions_instead_of_resurrecting() {
+    let dav = DavMock::start(true, Some("Basic YWxpY2U6c2VjcmV0".into())).await;
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    let lib = s.dir.join("library");
+    patch_remote(
+        &s,
+        &o,
+        json!({
+            "enabled": true,
+            "url": dav.url,
+            "mode": "webdav",
+            "username": "alice",
+            "password": "secret",
+            "cache_songs": 2
+        }),
+    )
+    .await;
+    let first = run_storage_job(&s, &o, "/storage/sync").await;
+    assert!(first["errors"].as_array().unwrap().is_empty(), "{first}");
+
+    // Deleting a local metadata file must not download it again on prefetch.
+    std::fs::remove_file(lib.join("song-0/f0.json")).unwrap();
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
+    assert!(!lib.join("song-0/f0.json").exists(), "deleted local file was resurrected");
+    assert!(
+        prefetch["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["song_id"] == "song-0" && c["file"] == "f0.json"),
+        "{prefetch}"
+    );
+
+    // Deleting a remote metadata file must not upload it again on sync.
+    dav.remove("song-0/chart.json");
+    let sync = run_storage_job(&s, &o, "/storage/sync").await;
+    assert!(dav.get("song-0/chart.json").is_none(), "deleted remote file was reuploaded");
+    assert!(lib.join("song-0/chart.json").is_file());
+    assert!(
+        sync["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["song_id"] == "song-0" && c["file"] == "chart.json"),
+        "{sync}"
+    );
+
+    // Deleting a whole local song must not be resurrected by remote discovery.
+    std::fs::remove_dir_all(lib.join("song-1")).unwrap();
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
+    assert!(!lib.join("song-1/song.json").exists(), "deleted song was resurrected");
+    assert!(
+        prefetch["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["song_id"] == "song-1" && c["file"] == "song.json"),
+        "{prefetch}"
+    );
+    s.stop().await;
+}
+
+/// Conflict resolution can keep either side and updates the manifest/report.
+#[tokio::test]
+async fn webdav_conflict_resolution_keeps_chosen_side() {
+    let dav = DavMock::start(true, Some("Basic YWxpY2U6c2VjcmV0".into())).await;
+    let s = start(Opts::default()).await;
+    let (o, _) = s.owner().await;
+    let lib = s.dir.join("library");
+    let local_chart = read(&lib.join("song-0/chart.json"));
+    let remote_chart = [local_chart.as_slice(), b" remote"].concat();
+    dav.put("song-0/chart.json", remote_chart.clone(), 1_700_000_000_000.0);
+    set_mtime(&lib.join("song-0/chart.json"), 1_700_000_000_000);
+    patch_remote(
+        &s,
+        &o,
+        json!({
+            "enabled": true,
+            "url": dav.url,
+            "mode": "webdav",
+            "username": "alice",
+            "password": "secret"
+        }),
+    )
+    .await;
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
+    assert_eq!(report["counts"]["conflicts"], 1, "{report}");
+    let (st, body) = s
+        .post(
+            "/storage/resolve",
+            Some(&o),
+            json!({"song_id": "song-0", "file": "chart.json", "keep": "local"}),
+        )
+        .await;
+    assert_eq!(st, 204, "{body}");
+    assert_eq!(dav.get("song-0/chart.json").unwrap(), local_chart);
+    let (st, status) = s.get("/storage/status", Some(&o)).await;
+    assert_eq!(st, 200);
+    assert_eq!(status["last_sync"]["counts"]["conflicts"], 0, "{status}");
+    s.stop().await;
+}
+
 /// B1: mainstream WebDAV servers omit PUT/MKCOL from a collection's Allow header even when the
 /// server is writable. The probe confirms with a temporary write, and sync still works.
 #[tokio::test]
@@ -772,8 +1064,7 @@ async fn webdav_probe_accepts_realistic_allow_headers_and_syncs() {
             (Some(true), Some(true), Some(true)),
             "{name}: {caps}"
         );
-        let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-        assert_eq!(st, 200, "{name}: {report}");
+        let report = run_storage_job(&s, &o, "/storage/sync").await;
         assert!(report["errors"].as_array().unwrap().is_empty(), "{name}: {report}");
         assert!(report["counts"]["uploaded"].as_u64().unwrap() > 0, "{name}: {report}");
         s.stop().await;
@@ -793,16 +1084,14 @@ async fn prefetch_never_uploads_after_baseline() {
         json!({"enabled": true, "url": dav.url, "mode": "webdav", "cache_songs": 2}),
     )
     .await;
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
     let synced_f0 = dav.get("song-0/f0.json").unwrap();
 
     let local_f0 = [read(&lib.join("song-0/f0.json")).as_slice(), b" local"].concat();
     std::fs::write(lib.join("song-0/f0.json"), &local_f0).unwrap();
 
-    let (st, prefetch) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{prefetch}");
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert_eq!(prefetch["counts"]["uploaded"], 0, "{prefetch}");
     assert!(prefetch["errors"].as_array().unwrap().is_empty(), "{prefetch}");
     assert_eq!(dav.get("song-0/f0.json").unwrap(), synced_f0);
@@ -853,17 +1142,16 @@ async fn http_prefetch_does_not_try_to_upload_local_edits() {
     let url = format!("http://{addr}");
     patch_remote(&s, &o, json!({"enabled": true, "url": url, "mode": "http", "cache_songs": 2}))
         .await;
-    let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert_eq!(read(&lib.join("song-0/chart.json")), chart0);
 
     let edited = [chart0.as_slice(), b" local"].concat();
     std::fs::write(lib.join("song-0/chart.json"), &edited).unwrap();
-    let (st, prefetch) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{prefetch}");
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert_eq!(prefetch["counts"]["uploaded"], 0, "{prefetch}");
     assert!(prefetch["errors"].as_array().unwrap().is_empty(), "{prefetch}");
     assert_eq!(read(&lib.join("song-0/chart.json")), edited);
+    let _ = report;
     s.stop().await;
 }
 
@@ -882,8 +1170,7 @@ async fn switching_remote_discards_baselines() {
         json!({"enabled": true, "url": dav_a.url, "mode": "webdav", "cache_songs": 2}),
     )
     .await;
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(lib.join(".remote-sync.json")).unwrap()).unwrap();
@@ -905,8 +1192,7 @@ async fn switching_remote_discards_baselines() {
     .await;
     assert!(!lib.join(".remote-sync.json").exists(), "switch must discard baselines");
 
-    let (st, prefetch) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{prefetch}");
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert_eq!(read(&lib.join("song-0/chart.json")), local_chart0);
     assert_eq!(read(&lib.join("song-0/f0.json")), local_f00);
     assert_eq!(dav_b.get("song-0/chart.json").unwrap(), older_chart);
@@ -926,16 +1212,14 @@ async fn switching_remote_discards_baselines() {
     assert_eq!(manifest["remote"], dav_b.url);
 
     // Sync uploads the newer local files to B and records B's baseline.
-    let (st, sync) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{sync}");
+    let sync = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(sync["errors"].as_array().unwrap().is_empty(), "{sync}");
     assert_eq!(dav_b.get("song-0/chart.json").unwrap(), local_chart0);
 
     // A newer remote edit on B is downloaded using the new baseline.
     let newer_chart = [local_chart0.as_slice(), b"\n\n"].concat();
     dav_b.put("song-0/chart.json", newer_chart.clone(), 1_800_000_000_000.0);
-    let (st, prefetch) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{prefetch}");
+    let prefetch = run_storage_job(&s, &o, "/storage/prefetch").await;
     let local_now = read(&lib.join("song-0/chart.json"));
     assert_eq!(local_now.len(), newer_chart.len(), "{prefetch}");
     assert_eq!(local_now, newer_chart, "{prefetch}");
@@ -973,8 +1257,7 @@ async fn first_sync_conflicts_when_timestamps_are_too_close() {
         json!({"enabled": true, "url": dav.url, "mode": "webdav", "cache_songs": 2}),
     )
     .await;
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     for file in ["chart.json", "f0.json"] {
         assert!(
             report["conflicts"]
@@ -1007,8 +1290,7 @@ async fn remote_edit_during_upload_is_reported_as_conflict() {
         json!({"enabled": true, "url": dav.url, "mode": "webdav", "cache_songs": 2}),
     )
     .await;
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
 
     let local_f0 = [read(&lib.join("song-0/f0.json")).as_slice(), b" local"].concat();
@@ -1016,8 +1298,7 @@ async fn remote_edit_during_upload_is_reported_as_conflict() {
     let other_device = b"{\"from\":\"another-device\"}".to_vec();
     dav.replace_after_next_get("song-0/f0.json", other_device.clone(), 1_800_000_000_000.0);
 
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(
         report["conflicts"]
             .as_array()
@@ -1045,8 +1326,7 @@ async fn local_edit_during_download_is_kept() {
         json!({"enabled": true, "url": dav.url, "mode": "webdav", "cache_songs": 2}),
     )
     .await;
-    let (st, report) = s.post("/storage/sync", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/sync").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
 
     let mut song_value: Value =
@@ -1071,8 +1351,9 @@ async fn local_edit_during_download_is_kept() {
     assert_eq!(song["title"], "Local Title");
 
     gate.release();
-    let (st, prefetch) = task.await.unwrap();
-    assert_eq!(st, 200, "{prefetch}");
+    let (st, started) = task.await.unwrap();
+    assert_eq!(st, 202, "{started}");
+    let prefetch = wait_storage_job(&s, &o, &started).await;
     let local: Value = serde_json::from_slice(&read(&lib.join("song-0/song.json"))).unwrap();
     assert_eq!(local["title"], "Local Title");
     assert_eq!(dav.get("song-0/song.json").unwrap(), remote_song);
@@ -1141,8 +1422,7 @@ async fn http_head_errors_are_reported() {
 
     for status in [401u16, 500] {
         head_status.store(status, Ordering::Relaxed);
-        let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-        assert_eq!(st, 200, "{status}: {report}");
+        let report = run_storage_job(&s, &o, "/storage/prefetch").await;
         let errors = report["errors"].as_array().unwrap();
         assert!(!errors.is_empty(), "{status}: {report}");
         assert_eq!(report["counts"]["errors"].as_u64().unwrap() as usize, errors.len(), "{report}");
@@ -1151,8 +1431,7 @@ async fn http_head_errors_are_reported() {
     }
 
     head_status.store(0, Ordering::Relaxed);
-    let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
     assert_eq!(read(&lib.join("song-0/chart.json")), chart0);
     s.stop().await;
@@ -1172,8 +1451,7 @@ async fn webdav_root_listing_errors_are_reported() {
     .await;
     for status in [401u16, 500] {
         dav.set_propfind_status(status);
-        let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-        assert_eq!(st, 200, "{status}: {report}");
+        let report = run_storage_job(&s, &o, "/storage/prefetch").await;
         let errors = report["errors"].as_array().unwrap();
         assert!(
             errors.iter().any(|e| e["message"]
@@ -1186,8 +1464,7 @@ async fn webdav_root_listing_errors_are_reported() {
         assert_eq!(report["counts"]["downloaded"], 0, "{status}: {report}");
     }
     dav.set_propfind_status(0);
-    let (st, report) = s.post("/storage/prefetch", Some(&o), json!({})).await;
-    assert_eq!(st, 200, "{report}");
+    let report = run_storage_job(&s, &o, "/storage/prefetch").await;
     assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
     s.stop().await;
 }

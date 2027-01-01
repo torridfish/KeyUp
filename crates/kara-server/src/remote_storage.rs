@@ -14,12 +14,22 @@ use futures_util::stream;
 use kara_core::{ErrorCode, RemoteStorageMode, RemoteStorageSettings};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::io::AsyncReadExt;
 
 /// Metadata JSON files are capped to stay well below memory limits.
 pub const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const UPLOAD_CHUNK: usize = 64 * 1024;
+/// Uploads may legitimately exceed a minute for large media files, so the upload client has no
+/// total read timeout. A stall is detected by the lack of progress on the request body instead.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Capability description returned by `probe` and shown in the settings page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,8 +84,7 @@ pub fn active_config(
     fallback: Option<MediaCacheConfig>,
 ) -> Option<RemoteStorageConfig> {
     let cfg = crate::config::media_cache_config(settings, fallback)?;
-    let name =
-        cfg.default_source.as_deref().or_else(|| cfg.sources.keys().next().map(String::as_str))?;
+    let name = crate::config::default_source_name(&cfg)?;
     cfg.sources.get(name).map(RemoteStorageConfig::from_source)
 }
 
@@ -83,6 +92,16 @@ pub fn client() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+/// A separate client for writes: `read_timeout` on the read client covers the whole request
+/// including a large upload body, so uploads use a client without that total timeout and rely on
+/// the body progress watchdog in `send_upload` instead.
+pub fn upload_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -105,6 +124,38 @@ pub enum PutCondition {
     /// Only replace the version with this entity tag: fail with `412` when it changed.
     IfMatch(String),
 }
+
+/// Remove credentials embedded in a URL before showing it in status responses or logs. Settings
+/// URLs reject credentials, but environment catalogs may come from older deployments.
+pub fn redact_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut u) => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+            }
+            let mut s = u.to_string();
+            while s.ends_with('/') && s.len() > 1 && !url.ends_with('/') {
+                s.pop();
+            }
+            s
+        }
+        Err(_) => url.to_owned(),
+    }
+}
+
+/// Whether a remote base URL is acceptable: http(s), with a host, and without embedded
+/// credentials, a query or a fragment (the same rules as the settings page).
+pub fn valid_url(url: &str) -> bool {
+    url::Url::parse(url.trim()).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none_or(str::is_empty)
+            && u.query().is_none()
+            && u.fragment().is_none()
+    })
+}
 fn clean(s: Option<&str>) -> Option<String> {
     s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
@@ -115,6 +166,7 @@ pub fn adapter_with_client(cfg: &RemoteStorageConfig, client: Client) -> Arc<dyn
         RemoteStorageMode::Http => Arc::new(HttpAdapter { client, base, token: cfg.token.clone() }),
         RemoteStorageMode::Webdav => Arc::new(WebdavAdapter {
             client,
+            upload_client: upload_client(),
             base,
             token: cfg.token.clone(),
             username: cfg.username.clone(),
@@ -195,6 +247,8 @@ pub trait StorageAdapter: Send + Sync {
     async fn put_bytes(&self, path: &str, bytes: Vec<u8>, condition: PutCondition)
     -> ApiResult<()>;
     async fn put_file(&self, path: &str, file: &Path, condition: PutCondition) -> ApiResult<()>;
+    /// Move (rename/replace) a remote file. Used to install a completed upload atomically.
+    async fn move_file(&self, from: &str, to: &str) -> ApiResult<()>;
     async fn mkcol(&self, dir: &str) -> ApiResult<()>;
 }
 
@@ -216,36 +270,61 @@ impl StorageAdapter for HttpAdapter {
         let mut caps = StorageCapabilities {
             configured: true,
             mode: RemoteStorageMode::Http,
-            url: self.base.clone(),
+            url: redact_url(&self.base),
             reachable: false,
             readable: false,
             webdav: false,
             writable: false,
             error: None,
         };
+        let url = endpoint(&self.base, "");
         let req = with_auth(
-            self.client.request(Method::OPTIONS, endpoint(&self.base, "")),
+            self.client.request(Method::OPTIONS, url.clone()),
             RemoteStorageMode::Http,
             &self.token,
             &None,
             &None,
         );
-        match tokio::time::timeout(Duration::from_secs(10), req.send()).await {
+        let status = match tokio::time::timeout(Duration::from_secs(10), req.send()).await {
             Err(_) => {
                 caps.error = Some("remote storage timed out".into());
+                return caps;
             }
             Ok(Err(e)) => {
                 caps.error = Some(format!("remote storage is unreachable: {}", e.without_url()));
+                return caps;
+            }
+            Ok(Ok(resp)) => resp.status(),
+        };
+        caps.reachable = true;
+        if status.is_success() || status.is_redirection() {
+            caps.readable = true;
+            return caps;
+        }
+        // OPTIONS is commonly refused or not implemented even when GET works. Confirm with a
+        // read before reporting bad credentials or an unusable server.
+        if status.is_server_error() {
+            caps.error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
+            return caps;
+        }
+        let get =
+            with_auth(self.client.get(url), RemoteStorageMode::Http, &self.token, &None, &None);
+        match tokio::time::timeout(Duration::from_secs(10), get.send()).await {
+            Err(_) => caps.error = Some("remote storage timed out".into()),
+            Ok(Err(e)) => {
+                caps.error = Some(format!("remote storage is unreachable: {}", e.without_url()))
             }
             Ok(Ok(resp)) => {
-                caps.reachable = true;
                 let status = resp.status();
-                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    caps.error = Some("remote storage rejected the credentials".into());
-                } else if status.is_server_error() {
-                    caps.error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
-                } else {
+                if status.is_success()
+                    || status.is_redirection()
+                    || status == StatusCode::RANGE_NOT_SATISFIABLE
+                {
                     caps.readable = true;
+                } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    caps.error = Some("remote storage rejected the credentials".into());
+                } else {
+                    caps.error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
                 }
             }
         }
@@ -336,6 +415,9 @@ impl StorageAdapter for HttpAdapter {
     async fn put_file(&self, _path: &str, _file: &Path, _condition: PutCondition) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
+    async fn move_file(&self, _from: &str, _to: &str) -> ApiResult<()> {
+        Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
+    }
     async fn mkcol(&self, _dir: &str) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
@@ -343,6 +425,7 @@ impl StorageAdapter for HttpAdapter {
 
 struct WebdavAdapter {
     client: Client,
+    upload_client: Client,
     base: String,
     token: Option<String>,
     username: Option<String>,
@@ -370,7 +453,7 @@ impl WebdavAdapter {
         StorageCapabilities {
             configured: true,
             mode: RemoteStorageMode::Webdav,
-            url: self.base.clone(),
+            url: redact_url(&self.base),
             reachable,
             readable: reachable && error.is_none(),
             webdav,
@@ -411,14 +494,6 @@ impl StorageAdapter for WebdavAdapter {
                 }
                 Ok(Ok(resp)) => (resp.status(), resp.headers().clone()),
             };
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return self.capabilities(
-                true,
-                false,
-                false,
-                Some("remote storage rejected the credentials".into()),
-            );
-        }
         if status.is_server_error() {
             return self.capabilities(
                 true,
@@ -448,7 +523,8 @@ impl StorageAdapter for WebdavAdapter {
             });
         let mut error = None;
         if !webdav {
-            // Some servers do not answer OPTIONS well, but still support PROPFIND.
+            // Servers may answer OPTIONS with 403/404/405 or omit DAV methods, while still
+            // supporting PROPFIND. Check before deciding the server or credentials are bad.
             let req = self.propfind(collection_endpoint(&self.base, ""), "0");
             match tokio::time::timeout(Duration::from_secs(10), req.send()).await {
                 Ok(Ok(resp)) => {
@@ -465,16 +541,30 @@ impl StorageAdapter for WebdavAdapter {
                         error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
                     } else if status == StatusCode::MULTI_STATUS || status.is_success() {
                         webdav = true;
+                    } else if status == StatusCode::NOT_FOUND
+                        || status == StatusCode::METHOD_NOT_ALLOWED
+                        || status == StatusCode::NOT_IMPLEMENTED
+                    {
+                        error = Some(format!(
+                            "remote storage is not a WebDAV server (HTTP {})",
+                            status.as_u16()
+                        ));
                     }
                 }
                 Ok(Err(e)) => {
                     error = Some(format!("remote storage is unreachable: {}", e.without_url()));
                 }
-                Err(_) => {}
+                Err(_) => {
+                    error = Some("remote storage timed out".into());
+                }
             }
         }
         if !webdav && error.is_none() {
-            error = Some("remote storage is not a writable WebDAV server".into());
+            error = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                Some("remote storage rejected the credentials".into())
+            } else {
+                Some("remote storage is not a writable WebDAV server".into())
+            };
         }
         let mut writable = false;
         if webdav {
@@ -558,16 +648,18 @@ impl StorageAdapter for WebdavAdapter {
                 if e.path.is_empty() || e.path.trim_matches('/') == dir {
                     return None;
                 }
+                let p = e.path.trim_matches('/');
                 let rest = if dir.is_empty() {
-                    e.path.trim_matches('/')
+                    p
                 } else {
-                    e.path.trim_matches('/').strip_prefix(dir)?.trim_start_matches('/')
+                    let prefix = format!("{dir}/");
+                    p.strip_prefix(&prefix)?
                 };
-                if dir.is_empty() && rest.contains('/') {
+                if rest.is_empty() || rest.contains('/') {
                     return None;
                 }
                 e.name = rest.to_owned();
-                e.path = e.path.trim_matches('/').to_owned();
+                e.path = p.to_owned();
                 Some(e)
             })
             .collect())
@@ -578,30 +670,59 @@ impl StorageAdapter for WebdavAdapter {
         bytes: Vec<u8>,
         condition: PutCondition,
     ) -> ApiResult<()> {
+        let progress = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let len = bytes.len() as u64;
+        let stream = bytes_stream(bytes, progress.clone(), started);
         let req = self
-            .with_condition(self.auth(self.client.put(endpoint(&self.base, path))), &condition)
-            .body(bytes);
-        self.check_put(req, path).await
+            .with_condition(
+                self.auth(self.upload_client.put(endpoint(&self.base, path))),
+                &condition,
+            )
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(reqwest::Body::wrap_stream(stream));
+        let resp = self.send_upload(req, progress, path).await?;
+        self.check_put_status(resp, path)
     }
     async fn put_file(&self, path: &str, file: &Path, condition: PutCondition) -> ApiResult<()> {
         let f = tokio::fs::File::open(file).await.map_err(AppError::internal)?;
         let len = f.metadata().await.map_err(AppError::internal)?.len();
-        let stream = file_stream(f);
+        let progress = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let stream = file_stream(f, progress.clone(), started);
         let req = self
-            .with_condition(self.auth(self.client.put(endpoint(&self.base, path))), &condition)
+            .with_condition(
+                self.auth(self.upload_client.put(endpoint(&self.base, path))),
+                &condition,
+            )
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(reqwest::Body::wrap_stream(stream));
-        self.check_put(req, path).await
+        let resp = self.send_upload(req, progress, path).await?;
+        self.check_put_status(resp, path)
+    }
+    async fn move_file(&self, from: &str, to: &str) -> ApiResult<()> {
+        let method = Method::from_bytes(b"MOVE").expect("valid method");
+        let req = self
+            .auth(self.client.request(method, endpoint(&self.base, from)))
+            .header("Destination", endpoint(&self.base, to))
+            .header("Overwrite", "T");
+        let resp = req.send().await.map_err(|e| unavailable("move", e))?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            Err(source_error("remote storage rejected the credentials"))
+        } else {
+            tracing::warn!("remote storage move {from} -> {to}: HTTP {}", status.as_u16());
+            Err(source_error("remote storage write failed"))
+        }
     }
     async fn mkcol(&self, dir: &str) -> ApiResult<()> {
         let method = Method::from_bytes(b"MKCOL").expect("valid method");
         let req = self.auth(self.client.request(method, collection_endpoint(&self.base, dir)));
         let resp = req.send().await.map_err(|e| unavailable("mkcol", e))?;
         let status = resp.status();
-        if status.is_success()
-            || status == StatusCode::METHOD_NOT_ALLOWED
-            || status == StatusCode::CONFLICT
-        {
+        if status.is_success() || status == StatusCode::METHOD_NOT_ALLOWED {
             // 405 means the collection already exists for many WebDAV servers.
             Ok(())
         } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -643,8 +764,37 @@ impl WebdavAdapter {
         let _ = tokio::time::timeout(Duration::from_secs(5), cleanup.send()).await;
         Ok(true)
     }
-    async fn check_put(&self, req: RequestBuilder, path: &str) -> ApiResult<()> {
-        let resp = req.send().await.map_err(|e| unavailable("put", e))?;
+    /// Send an upload while allowing an arbitrarily long transfer as long as the body keeps
+    /// making progress. The read client's total 60 second timeout would otherwise abort large
+    /// files; here the timer only fires when the stream has produced no new chunk for a while.
+    async fn send_upload(
+        &self,
+        req: RequestBuilder,
+        progress: Arc<AtomicU64>,
+        path: &str,
+    ) -> ApiResult<Response> {
+        let mut fut = Box::pin(req.send());
+        let mut last_seen = 0u64;
+        let mut idle_since = tokio::time::Instant::now();
+        loop {
+            match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, &mut fut).await {
+                Ok(res) => return res.map_err(|e| unavailable("put", e)),
+                Err(_) => {
+                    let p = progress.load(Ordering::Relaxed);
+                    if p != last_seen {
+                        last_seen = p;
+                        idle_since = tokio::time::Instant::now();
+                        continue;
+                    }
+                    if idle_since.elapsed() >= UPLOAD_IDLE_TIMEOUT {
+                        tracing::warn!("remote storage put {path}: upload stalled");
+                        return Err(source_error("remote storage upload timed out"));
+                    }
+                }
+            }
+        }
+    }
+    fn check_put_status(&self, resp: Response, path: &str) -> ApiResult<()> {
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -694,18 +844,40 @@ impl WebdavAdapter {
 
 fn file_stream(
     file: tokio::fs::File,
+    progress: Arc<AtomicU64>,
+    started: Instant,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    stream::unfold(file, |mut f| async move {
+    stream::unfold((file, progress, started), |(mut f, progress, started)| async move {
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
+                progress.store(started.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
                 buf.truncate(n);
-                Some((Ok(Bytes::from(buf)), f))
+                Some((Ok(Bytes::from(buf)), (f, progress, started)))
             }
-            Err(e) => Some((Err(e), f)),
+            Err(e) => Some((Err(e), (f, progress, started))),
         }
     })
+}
+
+fn bytes_stream(
+    bytes: Vec<u8>,
+    progress: Arc<AtomicU64>,
+    started: Instant,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    stream::unfold(
+        (bytes, 0usize, progress, started),
+        |(bytes, offset, progress, started)| async move {
+            if offset >= bytes.len() {
+                return None;
+            }
+            let end = (offset + UPLOAD_CHUNK).min(bytes.len());
+            progress.store(started.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+            let chunk = Bytes::copy_from_slice(&bytes[offset..end]);
+            Some((Ok(chunk), (bytes, end, progress, started)))
+        },
+    )
 }
 
 #[derive(Default)]
@@ -863,25 +1035,35 @@ fn href_to_relative(href: &str, base_url: &str) -> Option<String> {
         return None;
     }
     let base = url::Url::parse(base_url).ok()?;
-    let base_path = base.path().trim_end_matches('/').to_owned();
+    let base_encoded = base.path().trim_end_matches('/').to_owned();
     let raw_path = if href.starts_with("http://") || href.starts_with("https://") {
         url::Url::parse(href).ok()?.path().to_owned()
+    } else if href.starts_with("//") {
+        url::Url::parse(&format!("{}:{}", base.scheme(), href)).ok()?.path().to_owned()
     } else {
         let without = href.split(['?', '#']).next().unwrap_or(href);
         if without.starts_with('/') {
             without.to_owned()
-        } else if base_path.is_empty() {
+        } else if base_encoded.is_empty() {
             format!("/{without}")
         } else {
-            format!("{base_path}/{without}")
+            format!("{base_encoded}/{without}")
         }
     };
-    let decoded = percent_encoding::percent_decode_str(&raw_path).decode_utf8_lossy();
-    let decoded = decoded.trim_end_matches('/').to_owned();
-    let rel = if base_path.is_empty() {
-        decoded.trim_start_matches('/').to_owned()
+    let decoded_path = percent_encoding::percent_decode_str(&raw_path).decode_utf8_lossy();
+    let decoded_path = decoded_path.trim_end_matches('/');
+    let decoded_base = percent_encoding::percent_decode_str(&base_encoded).decode_utf8_lossy();
+    let decoded_base = decoded_base.trim_end_matches('/');
+    let rel = if decoded_base.is_empty() {
+        decoded_path.trim_start_matches('/').to_owned()
+    } else if decoded_path == decoded_base {
+        return None;
+    } else if let Some(rest) = decoded_path.strip_prefix(decoded_base)
+        && rest.starts_with('/')
+    {
+        rest.trim_start_matches('/').to_owned()
     } else {
-        decoded.strip_prefix(&base_path)?.trim_start_matches('/').to_owned()
+        return None;
     };
     Some(rel)
 }
@@ -944,6 +1126,79 @@ mod tests {
         assert_eq!(entries[0].name, "song-0");
         assert!(entries[0].is_dir);
         assert_eq!(entries[0].modified_ms, Some(1_798_884_000_000.0));
+    }
+
+    #[tokio::test]
+    async fn resolves_encoded_base_paths_absolute_hrefs_and_segment_boundaries() {
+        let xml = propfind_response(&[
+            ("/dav/My%20Music/", true, None, "Sat, 02 Jan 2027 10:00:00 GMT"),
+            ("/dav/My%20Music/song-0/", true, None, "Sat, 02 Jan 2027 10:00:00 GMT"),
+            (
+                "http://example.test/dav/My%20Music/song-1/chart.json",
+                false,
+                Some(5),
+                "Sat, 02 Jan 2027 10:00:00 GMT",
+            ),
+            ("song-2/f0.json", false, Some(7), "Sat, 02 Jan 2027 10:00:00 GMT"),
+            // Same string prefix but not a whole path segment: must be rejected.
+            ("/dav/My%20Music2/other/", true, None, "Sat, 02 Jan 2027 10:00:00 GMT"),
+        ]);
+        let entries = parse_multistatus(&xml, "http://example.test/dav/My%20Music");
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["song-0", "song-1/chart.json", "song-2/f0.json"]);
+        assert!(
+            href_to_relative("/dav/My%20Music2/other/", "http://example.test/dav/My%20Music")
+                .is_none()
+        );
+        assert_eq!(
+            href_to_relative(
+                "https://example.test/dav/My%20Music/song-0/chart.json",
+                "https://example.test/dav/My%20Music"
+            )
+            .as_deref(),
+            Some("song-0/chart.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_report_options_404_as_readable() {
+        let app = Router::new().fallback(|method: axum::http::Method| async move {
+            if method == axum::http::Method::OPTIONS {
+                (StatusCode::NOT_FOUND, "").into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Http,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let adapter = adapter_with_client(&cfg, client());
+        let caps = adapter.probe().await;
+        assert!(caps.reachable);
+        assert!(!caps.readable, "{caps:?}");
+        assert!(caps.error.is_some());
+    }
+
+    #[test]
+    fn validates_and_redacts_remote_urls() {
+        assert!(valid_url("https://storage.example/base"));
+        assert!(!valid_url("https://user:password@storage.example"));
+        assert!(!valid_url("https://storage.example?q=1"));
+        assert!(!valid_url("ftp://storage.example"));
+        assert_eq!(
+            redact_url("https://user:password@storage.example/base"),
+            "https://storage.example/base"
+        );
+        assert_eq!(redact_url("https://storage.example/base"), "https://storage.example/base");
     }
 
     #[tokio::test]

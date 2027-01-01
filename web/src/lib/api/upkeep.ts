@@ -110,6 +110,15 @@ export type SyncReport = {
   errors: FileError[];
   counts: SyncCounts;
 };
+export type SyncJobStatus = {
+  kind: string;
+  started_at: number;
+  finished_at: number | null;
+  running: boolean;
+  songs_total: number;
+  songs_done: number;
+  cancel_requested: boolean;
+};
 export type RemoteStorageStatus = {
   configured: boolean;
   enabled: boolean;
@@ -117,6 +126,7 @@ export type RemoteStorageStatus = {
   url: string;
   capabilities: StorageCapabilities | null;
   last_sync: SyncReport | null;
+  job?: SyncJobStatus | null;
 };
 export type TokenScope = 'read' | 'control';
 export type ApiToken = {
@@ -162,9 +172,13 @@ export const upkeep = {
   storage: () => get<StorageUse>('/storage'),
   remoteStatus: () => get<RemoteStorageStatus>('/storage/status'),
   remoteProbe: () => post<StorageCapabilities>('/storage/probe'),
-  remotePrefetch: () => post<SyncReport>('/storage/prefetch'),
-  remoteSync: () => post<SyncReport>('/storage/sync'),
-  remoteUpload: () => post<SyncReport>('/storage/upload'),
+  remotePrefetch: () => post<SyncJobStatus>('/storage/prefetch'),
+  remoteSync: () => post<SyncJobStatus>('/storage/sync'),
+  remoteUpload: () => post<SyncJobStatus>('/storage/upload'),
+  remoteJob: () => get<SyncJobStatus | null>('/storage/job'),
+  remoteCancel: () => del('/storage/job'),
+  remoteResolve: (b: { song_id: string; file: string; keep: 'local' | 'remote' }) =>
+    post<void>('/storage/resolve', b),
   rescan: () => post<{ songs: number }>('/library/rescan'),
   tokens: () => get<ApiToken[]>('/tokens'),
   /** `token` can be seen only this once. */

@@ -504,6 +504,13 @@ pub async fn song_cover(
         .await?
         .cover
         .ok_or_else(|| AppError::not_found("file"))?;
+    let safe = !c.path.is_empty()
+        && c.path.len() <= 100
+        && !c.path.starts_with('.')
+        && c.path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !safe {
+        return Err(AppError::not_found("file"));
+    }
     let mime = files::media_mime(&c.path).ok_or_else(|| AppError::not_found("file"))?;
     files::serve(
         &crate::library::dir(&app.library(), &id)?.join(&c.path),

@@ -36,6 +36,7 @@ import {
   type Song,
   type Stage,
   type StorageCapabilities,
+  type SyncJobStatus,
   type SyncReport,
 } from '@/lib/api';
 import { DEFAULT_PREFS } from '@/lib/state/prefs.svelte';
@@ -235,7 +236,8 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
   let cur = s,
     invite: LinkStatus = { state: 'off', changed: false };
   let remoteCaps: StorageCapabilities | null = null,
-    lastRemoteSync: SyncReport | null = null;
+    lastRemoteSync: SyncReport | null = null,
+    remoteJob: SyncJobStatus | null = null;
   // ?link: the invite link is already created; ?linkfail: creation fails; ?own: a custom URL is set
   if (flag('link')) {
     invite = {
@@ -1172,14 +1174,23 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
         url: r.url,
         capabilities: remoteCaps,
         last_sync: lastRemoteSync,
+        job: remoteJob,
       };
     }
+    if (p === '/storage/job') {
+      if (method === 'DELETE') {
+        if (remoteJob) remoteJob = { ...remoteJob, cancel_requested: true };
+        return undefined;
+      }
+      return remoteJob ? structuredClone(remoteJob) : null;
+    }
+    if (p === '/storage/resolve' && method === 'POST') return undefined;
     if (
       (p === '/storage/probe' ||
         p === '/storage/prefetch' ||
         p === '/storage/sync' ||
         p === '/storage/upload') &&
-      (method === 'POST' || method === 'GET')
+      method === 'POST'
     ) {
       const r = cur.remote_storage;
       if (!r.enabled || !r.url.trim()) throw fail('invalid_input', 400);
@@ -1197,19 +1208,30 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
         };
         return structuredClone(remoteCaps);
       }
+      if (remoteJob?.running) throw fail('conflict', 409);
       if (p !== '/storage/prefetch' && r.mode !== 'webdav') throw fail('forbidden', 403);
       const kind =
         p === '/storage/prefetch' ? 'prefetch' : p === '/storage/sync' ? 'sync' : 'upload';
+      const now = Date.now();
       lastRemoteSync = {
         kind,
-        started_at: Date.now(),
-        finished_at: Date.now(),
+        started_at: now,
+        finished_at: now,
         songs: [],
         conflicts: [],
         errors: [],
         counts: { songs: 0, downloaded: 0, uploaded: 0, skipped: 0, conflicts: 0, errors: 0 },
       };
-      return structuredClone(lastRemoteSync);
+      remoteJob = {
+        kind,
+        started_at: now,
+        finished_at: now,
+        running: false,
+        songs_total: 0,
+        songs_done: 0,
+        cancel_requested: false,
+      };
+      return structuredClone(remoteJob);
     }
     if (p === '/models') return structuredClone(models);
     if (p === '/models/plan') {

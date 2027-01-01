@@ -5,7 +5,9 @@
     type FileConflict,
     type FileError,
     type RemoteStorageMode,
+    type RemoteStorageStatus,
     type StorageCapabilities,
+    type SyncJobStatus,
     type SyncReport,
   } from '@/lib/api';
   import { t, type Key } from '@/lib/i18n';
@@ -29,39 +31,69 @@
 
   const r = $derived(store.s!.remote_storage);
   const check = (v: string) => (urlProblem(v) === null ? null : t('settings.remote.url_bad'));
-  const configured = $derived(!!r.enabled && !!r.url.trim());
+  let status = $state<RemoteStorageStatus | null>(null);
+  const configured = $derived(
+    !!status?.configured || (!!r.enabled && !!r.url.trim()),
+  );
+  const shownUrl = $derived(
+    !!r.enabled && !!r.url.trim() ? r.url.trim() : (status?.url ?? ''),
+  );
+  const shownMode = $derived(
+    !!r.enabled && !!r.url.trim() ? r.mode : (status?.mode ?? r.mode),
+  );
   let caps = $state<StorageCapabilities | null>(null);
   let report = $state<SyncReport | null>(null);
-  let busy = $state<'' | 'probe' | 'prefetch' | 'sync' | 'upload'>('');
+  let job = $state<SyncJobStatus | null>(null);
+  let busy = $state<'' | 'probe' | 'prefetch' | 'sync' | 'upload' | 'resolve'>('');
   let failure = $state<string | null>(null);
-  const cap = $derived(caps ? capabilityState(caps) : r.mode === 'http' ? 'read_only' : 'unknown');
-  const write = $derived(canWrite(r.mode, caps));
+  const cap = $derived(caps ? capabilityState(caps) : shownMode === 'http' ? 'read_only' : 'unknown');
+  const write = $derived(canWrite(shownMode, caps));
+
+  async function refreshStatus() {
+    const st = await upkeep.remoteStatus();
+    status = st;
+    caps = st.capabilities;
+    report = st.last_sync;
+    job = st.job ?? null;
+  }
 
   onMount(() => {
     void (async () => {
       try {
-        const status = await upkeep.remoteStatus();
-        caps = status.capabilities;
-        report = status.last_sync;
+        await refreshStatus();
       } catch {
         /* The status row stays empty until the first probe. */
       }
     })();
   });
 
+  async function waitForJob() {
+    while (job?.running) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await refreshStatus();
+    }
+    await refreshStatus();
+  }
+
   async function run(kind: 'probe' | 'prefetch' | 'sync' | 'upload') {
-    if (busy) return;
+    if (busy || job?.running) return;
     busy = kind;
     failure = null;
     try {
+      // Wait for pending settings saves so syncing uses the URL or mode just typed.
+      const saved = await store.settled();
+      if (saved === false) return;
       if (kind === 'probe') {
         caps = await upkeep.remoteProbe();
-      } else if (kind === 'prefetch') {
-        report = await upkeep.remotePrefetch();
-      } else if (kind === 'sync') {
-        report = await upkeep.remoteSync();
       } else {
-        report = await upkeep.remoteUpload();
+        const started =
+          kind === 'prefetch'
+            ? await upkeep.remotePrefetch()
+            : kind === 'sync'
+              ? await upkeep.remoteSync()
+              : await upkeep.remoteUpload();
+        job = started;
+        await waitForJob();
       }
     } catch (e) {
       failure = errorText(e);
@@ -70,7 +102,33 @@
     }
   }
 
-  function save(
+  async function cancel() {
+    if (!job?.running) return;
+    try {
+      await upkeep.remoteCancel();
+      await refreshStatus();
+    } catch (e) {
+      failure = errorText(e);
+    }
+  }
+
+  async function resolve(c: FileConflict, keep: 'local' | 'remote') {
+    if (busy || job?.running) return;
+    busy = 'resolve';
+    failure = null;
+    try {
+      const saved = await store.settled();
+      if (saved === false) return;
+      await upkeep.remoteResolve({ song_id: c.song_id, file: c.file, keep });
+      await refreshStatus();
+    } catch (e) {
+      failure = errorText(e);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function save(
     p: Parameters<typeof store.save>[0],
     opts?: Parameters<typeof store.save>[1],
   ): Promise<boolean> {
@@ -81,7 +139,15 @@
       caps = null;
       failure = null;
     }
-    return store.save(p, opts);
+    const ok = await store.save(p, opts);
+    if (ok && p.remote_storage) {
+      try {
+        await refreshStatus();
+      } catch {
+        /* Keep the optimistic state until the next refresh. */
+      }
+    }
+    return ok;
   }
 
   const kindLabel = (kind: string) =>
@@ -183,8 +249,8 @@
     <p class="summary" data-configured={configured}>
       {configured
         ? t('settings.remote.configured_summary', {
-            url: r.url.trim(),
-            mode: t(`settings.remote.mode_${r.mode}` as Key),
+            url: shownUrl,
+            mode: t(`settings.remote.mode_${shownMode}` as Key),
           })
         : t('settings.remote.not_configured')}
     </p>
@@ -200,12 +266,17 @@
     </p>
     <div class="badges">
       <span class="badge" data-state={cap}>
-        {t(`settings.remote.mode_${r.mode}` as Key)} · {t(`settings.remote.cap_${cap}` as Key)}
+        {t(`settings.remote.mode_${shownMode}` as Key)} · {t(`settings.remote.cap_${cap}` as Key)}
       </span>
       {#if caps?.error}
         <span class="badge bad">{caps.error}</span>
       {/if}
     </div>
+    {#if job?.running}
+      <p class="job" role="status">
+        {t('settings.remote.running', { done: job.songs_done, total: job.songs_total })}
+      </p>
+    {/if}
     {#if failure}
       <p class="failure" role="alert">{failure}</p>
     {/if}
@@ -224,7 +295,25 @@
             <b>{t('settings.remote.conflicts')}</b>
             <ul>
               {#each report.conflicts as c (c.song_id + '/' + c.file)}
-                <li>{conflictLine(c)}</li>
+                <li class="conflict">
+                  <span>{conflictLine(c)}</span>
+                  <span class="conflict-actions">
+                    <Button
+                      variant="soft"
+                      disabled={!!busy || !!job?.running || !write}
+                      onclick={() => resolve(c, 'local')}
+                    >
+                      {t('settings.remote.keep_local')}
+                    </Button>
+                    <Button
+                      variant="soft"
+                      disabled={!!busy || !!job?.running}
+                      onclick={() => resolve(c, 'remote')}
+                    >
+                      {t('settings.remote.keep_remote')}
+                    </Button>
+                  </span>
+                </li>
               {/each}
             </ul>
           </div>
@@ -278,25 +367,30 @@
 
 <Row id="remote_actions" stack>
   <div class="actions">
-    <Button busy={busy === 'probe'} disabled={!!busy} onclick={() => run('probe')}>
+    <Button busy={busy === 'probe'} disabled={!!busy || !!job?.running} onclick={() => run('probe')}>
       {t('settings.remote.probe')}
     </Button>
-    <Button busy={busy === 'prefetch'} disabled={!!busy} onclick={() => run('prefetch')}>
+    <Button busy={busy === 'prefetch'} disabled={!!busy || !!job?.running} onclick={() => run('prefetch')}>
       {t('settings.remote.prefetch')}
     </Button>
     <Button
       variant="primary"
       busy={busy === 'sync'}
-      disabled={!!busy || !write}
+      disabled={!!busy || !!job?.running || !write}
       onclick={() => run('sync')}
     >
       {t('settings.remote.sync')}
     </Button>
-    <Button busy={busy === 'upload'} disabled={!!busy || !write} onclick={() => run('upload')}>
+    <Button busy={busy === 'upload'} disabled={!!busy || !!job?.running || !write} onclick={() => run('upload')}>
       {t('settings.remote.upload')}
     </Button>
+    {#if job?.running}
+      <Button variant="soft" disabled={job.cancel_requested} onclick={cancel}>
+        {t('settings.remote.cancel')}
+      </Button>
+    {/if}
   </div>
-  {#if r.mode === 'http'}
+  {#if shownMode === 'http'}
     <small>{t('settings.remote.http_readonly_hint')}</small>
   {:else if caps && !write}
     <small>{t('settings.remote.not_writable_hint')}</small>
@@ -345,6 +439,20 @@
   }
   .failure {
     color: var(--bad);
+  }
+  .job {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .conflict {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+  }
+  .conflict-actions {
+    display: inline-flex;
+    gap: 6px;
   }
   .report {
     margin-top: 4px;
