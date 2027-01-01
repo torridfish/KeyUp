@@ -498,8 +498,19 @@ impl Remote {
     fn spawn_resumed(&self, id: Id, hold: bool) {
         if let Some(me) = self.arc() {
             tokio::spawn(async move {
+                let Some(token) = me.get(&id).map(|w| w.cancel.clone()) else { return };
                 if hold {
-                    me.resume_original_hold(&id).await;
+                    let cancelled = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => true,
+                        _ = me.resume_original_hold(&id) => false,
+                    };
+                    if cancelled {
+                        return;
+                    }
+                }
+                if token.is_cancelled() {
+                    return;
                 }
                 me.run(&id).await;
             });

@@ -66,6 +66,8 @@ pub struct Library {
     refused: Mutex<HashSet<Id>>,
     /// Songs whose upload failed because their source was unavailable, and when to try again.
     retries: Mutex<HashMap<Id, (Instant, Duration)>>,
+    /// Last error of a song waiting to retry.
+    retry_errors: Mutex<HashMap<Id, ApiError>>,
     /// Only one fetch of the same song at a time.
     busy: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     /// Number of downloads users are waiting for. Background downloads give way.
@@ -86,7 +88,8 @@ impl Library {
     }
     /// When the next deferred upload is due, if any.
     fn next_retry(&self) -> Option<Instant> {
-        lock(&self.retries).values().map(|(at, _)| *at).min()
+        let now = Instant::now();
+        lock(&self.retries).values().map(|(at, _)| *at).filter(|at| *at > now).min()
     }
 }
 #[derive(Default, Clone)]
@@ -279,9 +282,10 @@ impl Remote {
         let start = Instant::now();
         let host = Host::open(&conf.url, &conf.token).await?;
         self.read_list(&host).await?;
+        let pending = lock(&self.library.retry_errors).values().next().cloned();
         {
             let mut v = lock(&self.library.view);
-            (v.online, v.error) = (true, None);
+            (v.online, v.error) = (true, pending);
         }
         self.send_new(&host).await?;
         let mut failed: Option<Vec<Id>> = None;
@@ -565,6 +569,7 @@ impl Remote {
         let list: Vec<(Id, String, String)> = self.read(move |c| Ok(c.prepare(&format!("SELECT id,json_extract(json,'$.title'),json_extract(json,'$.artist') {UNSENT} AND added_at>=?1 ORDER BY added_at"))?.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)).await?;
         let ids: HashSet<Id> = list.iter().map(|(id, _, _)| id.clone()).collect();
         lock(&self.library.retries).retain(|id, _| ids.contains(id));
+        lock(&self.library.retry_errors).retain(|id, _| ids.contains(id));
         for (id, title, artist) in list {
             if work.contains(&id) || lock(&self.library.refused).contains(&id) {
                 continue;
@@ -618,6 +623,7 @@ impl Remote {
             match sent {
                 Ok(_) => {
                     lock(&self.library.retries).remove(&id);
+                    lock(&self.library.retry_errors).remove(&id);
                     tracing::info!(song = %id, "stored in the library");
                 }
                 // A source can be unavailable for a lasting reason too (wrong size, invalid
@@ -625,6 +631,7 @@ impl Remote {
                 // after a delay, without blocking the others.
                 Err(e) if e.code == ErrorCode::SourceUnavailable => {
                     tracing::warn!("store {id} in the library: {e}");
+                    lock(&self.library.retry_errors).insert(id.clone(), e.clone());
                     lock(&self.library.view).error = Some(e);
                     let mut g = lock(&self.library.retries);
                     let wait = g.get(&id).map_or(RETRY_FIRST, |(_, w)| (*w * 2).min(RETRY_MAX));
@@ -639,6 +646,7 @@ impl Remote {
                 Err(e) => {
                     tracing::warn!("store {id} in the library: {e}");
                     lock(&self.library.retries).remove(&id);
+                    lock(&self.library.retry_errors).remove(&id);
                     lock(&self.library.refused).insert(id);
                     lock(&self.library.view).error = Some(e);
                 }
@@ -902,6 +910,7 @@ impl Remote {
     pub fn retry_library(&self) {
         lock(&self.library.refused).clear();
         lock(&self.library.retries).clear();
+        lock(&self.library.retry_errors).clear();
         self.library.poke.notify_one();
     }
     /// The song library was changed or disconnected. Songs with only an index entry are removed
@@ -913,6 +922,7 @@ impl Remote {
             lock(&self.library.known).clear();
             lock(&self.library.refused).clear();
             lock(&self.library.retries).clear();
+            lock(&self.library.retry_errors).clear();
             lock(&self.library.changing).clear();
             let ids = self
                 .write(|c| {
