@@ -276,8 +276,9 @@ impl App {
                 &new.remote_storage,
                 self.cfg.media_cache.clone(),
             );
-            if old_id != new_id {
-                // Baselines describe one remote; a different remote or mode starts fresh.
+            if old_id.is_some() && new_id.is_some() && old_id != new_id {
+                // Baselines describe one remote; a different remote or mode starts fresh. Disabling
+                // storage keeps the manifest so re-enabling the same remote keeps deletion history.
                 let _ = tokio::fs::remove_file(
                     std::path::Path::new(&new.library_path)
                         .join(crate::storage_sync::MANIFEST_FILE),

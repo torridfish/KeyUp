@@ -249,6 +249,8 @@ pub trait StorageAdapter: Send + Sync {
     async fn put_file(&self, path: &str, file: &Path, condition: PutCondition) -> ApiResult<()>;
     /// Move (rename/replace) a remote file. Used to install a completed upload atomically.
     async fn move_file(&self, from: &str, to: &str) -> ApiResult<()>;
+    /// Delete a remote file. A missing file is `Ok(())`.
+    async fn delete_file(&self, path: &str) -> ApiResult<()>;
     async fn mkcol(&self, dir: &str) -> ApiResult<()>;
 }
 
@@ -309,24 +311,64 @@ impl StorageAdapter for HttpAdapter {
         }
         let get =
             with_auth(self.client.get(url), RemoteStorageMode::Http, &self.token, &None, &None);
-        match tokio::time::timeout(Duration::from_secs(10), get.send()).await {
-            Err(_) => caps.error = Some("remote storage timed out".into()),
-            Ok(Err(e)) => {
-                caps.error = Some(format!("remote storage is unreachable: {}", e.without_url()))
+        let root_status = match tokio::time::timeout(Duration::from_secs(10), get.send()).await {
+            Err(_) => {
+                caps.error = Some("remote storage timed out".into());
+                return caps;
             }
-            Ok(Ok(resp)) => {
-                let status = resp.status();
-                if status.is_success()
-                    || status.is_redirection()
-                    || status == StatusCode::RANGE_NOT_SATISFIABLE
-                {
-                    caps.readable = true;
-                } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    caps.error = Some("remote storage rejected the credentials".into());
-                } else {
-                    caps.error = Some(format!("remote storage returned HTTP {}", status.as_u16()));
+            Ok(Err(e)) => {
+                caps.error = Some(format!("remote storage is unreachable: {}", e.without_url()));
+                return caps;
+            }
+            Ok(Ok(resp)) => resp.status(),
+        };
+        if root_status.is_success()
+            || root_status.is_redirection()
+            || root_status == StatusCode::RANGE_NOT_SATISFIABLE
+        {
+            caps.readable = true;
+            return caps;
+        }
+        if root_status == StatusCode::UNAUTHORIZED {
+            caps.error = Some("remote storage rejected the credentials".into());
+            return caps;
+        }
+        if root_status == StatusCode::FORBIDDEN || is_missing(root_status) {
+            // A static host often refuses OPTIONS and directory listing for `/` while serving
+            // song files below it. Request a harmless missing path to distinguish a host that
+            // simply hides indexes from a credential or server failure.
+            let probe_url = endpoint(&self.base, &format!(".kara-probe-{}", crate::util::new_id()));
+            let probe = with_auth(
+                self.client.get(probe_url),
+                RemoteStorageMode::Http,
+                &self.token,
+                &None,
+                &None,
+            );
+            match tokio::time::timeout(Duration::from_secs(10), probe.send()).await {
+                Err(_) => caps.error = Some("remote storage timed out".into()),
+                Ok(Err(e)) => {
+                    caps.error =
+                        Some(format!("remote storage is unreachable: {}", e.without_url()));
+                }
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    if status.is_success() || status.is_redirection() || is_missing(status) {
+                        caps.readable = true;
+                    } else if status == StatusCode::UNAUTHORIZED
+                        || (status == StatusCode::FORBIDDEN && self.token.is_some())
+                    {
+                        caps.error = Some("remote storage rejected the credentials".into());
+                    } else if status == StatusCode::FORBIDDEN {
+                        caps.readable = true;
+                    } else {
+                        caps.error =
+                            Some(format!("remote storage returned HTTP {}", status.as_u16()));
+                    }
                 }
             }
+        } else {
+            caps.error = Some(format!("remote storage returned HTTP {}", root_status.as_u16()));
         }
         caps
     }
@@ -418,6 +460,9 @@ impl StorageAdapter for HttpAdapter {
     async fn move_file(&self, _from: &str, _to: &str) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
+    async fn delete_file(&self, _path: &str) -> ApiResult<()> {
+        Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
+    }
     async fn mkcol(&self, _dir: &str) -> ApiResult<()> {
         Err(AppError::forbidden("remote storage is read-only in HTTP mode"))
     }
@@ -430,6 +475,10 @@ struct WebdavAdapter {
     token: Option<String>,
     username: Option<String>,
     password: Option<String>,
+}
+enum ProbeWrite {
+    Ok,
+    Rejected(StatusCode),
 }
 impl WebdavAdapter {
     fn auth(&self, req: RequestBuilder) -> RequestBuilder {
@@ -569,9 +618,18 @@ impl StorageAdapter for WebdavAdapter {
         let mut writable = false;
         if webdav {
             match self.temp_write_probe().await {
-                Ok(true) => writable = true,
-                Ok(false) => {}
-                Err(e) => tracing::warn!("remote storage write probe: {e}"),
+                Ok(ProbeWrite::Ok) => writable = true,
+                Ok(ProbeWrite::Rejected(status)) => {
+                    if status == StatusCode::UNAUTHORIZED && error.is_none() {
+                        error = Some("remote storage rejected the credentials".into());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("remote storage write probe: {e}");
+                    if error.is_none() {
+                        error = Some(format!("remote storage write probe failed: {e}"));
+                    }
+                }
             }
         }
         self.capabilities(true, webdav, writable, error)
@@ -717,6 +775,20 @@ impl StorageAdapter for WebdavAdapter {
             Err(source_error("remote storage write failed"))
         }
     }
+    async fn delete_file(&self, path: &str) -> ApiResult<()> {
+        let method = Method::from_bytes(b"DELETE").expect("valid method");
+        let req = self.auth(self.client.request(method, endpoint(&self.base, path)));
+        let resp = req.send().await.map_err(|e| unavailable("delete", e))?;
+        let status = resp.status();
+        if status.is_success() || is_missing(status) {
+            Ok(())
+        } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            Err(source_error("remote storage rejected the credentials"))
+        } else {
+            tracing::warn!("remote storage delete {path}: HTTP {}", status.as_u16());
+            Err(source_error("remote storage write failed"))
+        }
+    }
     async fn mkcol(&self, dir: &str) -> ApiResult<()> {
         let method = Method::from_bytes(b"MKCOL").expect("valid method");
         let req = self.auth(self.client.request(method, collection_endpoint(&self.base, dir)));
@@ -744,25 +816,48 @@ impl WebdavAdapter {
             ),
         }
     }
-    /// Confirm write access with a real write instead of trusting the `Allow` header of a
-    /// collection, which commonly omits PUT and MKCOL even on writable servers. The temporary file
-    /// is removed afterwards when the server allows DELETE.
-    async fn temp_write_probe(&self) -> Result<bool, String> {
-        let name = format!("kara-sync-probe-{}", crate::util::new_id());
-        let url = endpoint(&self.base, &name);
+    async fn delete_url(&self, url: String) -> Option<StatusCode> {
+        let method = Method::from_bytes(b"DELETE").expect("valid method");
+        let req = self.auth(self.client.request(method, url));
+        match tokio::time::timeout(Duration::from_secs(5), req.send()).await {
+            Ok(Ok(resp)) => Some(resp.status()),
+            _ => None,
+        }
+    }
+    /// Confirm write access with real writes instead of trusting the `Allow` header of a
+    /// collection, which commonly omits PUT, MKCOL and MOVE even on writable servers. Media
+    /// uploads rely on MOVE, so the probe checks PUT followed by MOVE. Fixed probe names keep
+    /// repeated probes from accumulating files when the server refuses DELETE.
+    async fn temp_write_probe(&self) -> Result<ProbeWrite, String> {
+        let src = "kara-sync-probe".to_owned();
+        let dst = "kara-sync-probe-moved".to_owned();
+        let src_url = endpoint(&self.base, &src);
+        let dst_url = endpoint(&self.base, &dst);
         let req =
-            self.auth(self.client.put(url.clone())).header(reqwest::header::CONTENT_LENGTH, 0);
+            self.auth(self.client.put(src_url.clone())).header(reqwest::header::CONTENT_LENGTH, 0);
         let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
             .await
             .map_err(|_| "timed out".to_owned())?
             .map_err(|e| e.without_url().to_string())?;
-        if !resp.status().is_success() {
-            return Ok(false);
+        let status = resp.status();
+        if !status.is_success() {
+            let _ = self.delete_url(src_url).await;
+            return Ok(ProbeWrite::Rejected(status));
         }
-        let method = Method::from_bytes(b"DELETE").expect("valid method");
-        let cleanup = self.auth(self.client.request(method, url));
-        let _ = tokio::time::timeout(Duration::from_secs(5), cleanup.send()).await;
-        Ok(true)
+        let method = Method::from_bytes(b"MOVE").expect("valid method");
+        let req = self
+            .auth(self.client.request(method, src_url.clone()))
+            .header("Destination", dst_url.clone())
+            .header("Overwrite", "T");
+        let move_result = tokio::time::timeout(Duration::from_secs(10), req.send()).await;
+        let _ = self.delete_url(src_url).await;
+        let _ = self.delete_url(dst_url).await;
+        let status = match move_result {
+            Err(_) => return Err("timed out".to_owned()),
+            Ok(Err(e)) => return Err(e.without_url().to_string()),
+            Ok(Ok(resp)) => resp.status(),
+        };
+        if status.is_success() { Ok(ProbeWrite::Ok) } else { Ok(ProbeWrite::Rejected(status)) }
     }
     /// Send an upload while allowing an arbitrarily long transfer as long as the body keeps
     /// making progress. The read client's total 60 second timeout would otherwise abort large
@@ -1161,14 +1256,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_does_not_report_options_404_as_readable() {
-        let app = Router::new().fallback(|method: axum::http::Method| async move {
-            if method == axum::http::Method::OPTIONS {
+    async fn http_probe_accepts_static_host_without_root_listing_but_not_bad_credentials() {
+        // Static hosts often refuse OPTIONS and return 403/404 for `/` while serving files.
+        let app =
+            Router::new().fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                if uri.path().trim_matches('/') == "broken-auth" {
+                    return (StatusCode::UNAUTHORIZED, "").into_response();
+                }
+                let _ = method;
                 (StatusCode::NOT_FOUND, "").into_response()
-            } else {
-                (StatusCode::NOT_FOUND, "").into_response()
-            }
-        });
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1181,11 +1278,32 @@ mod tests {
             username: None,
             password: None,
         };
-        let adapter = adapter_with_client(&cfg, client());
-        let caps = adapter.probe().await;
-        assert!(caps.reachable);
-        assert!(!caps.readable, "{caps:?}");
-        assert!(caps.error.is_some());
+        let caps = adapter_with_client(&cfg, client()).probe().await;
+        assert!(caps.reachable && caps.readable, "{caps:?}");
+        assert!(caps.error.is_none(), "{caps:?}");
+
+        let core_app = Router::new().fallback(|method: axum::http::Method| async move {
+            if method == axum::http::Method::OPTIONS {
+                (StatusCode::NOT_FOUND, "").into_response()
+            } else {
+                (StatusCode::UNAUTHORIZED, "").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, core_app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Http,
+            url: format!("http://{addr}"),
+            token: Some("bad".into()),
+            username: None,
+            password: None,
+        };
+        let caps = adapter_with_client(&cfg, client()).probe().await;
+        assert!(caps.reachable && !caps.readable, "{caps:?}");
+        assert!(caps.error.is_some(), "{caps:?}");
     }
 
     #[test]
@@ -1248,6 +1366,25 @@ mod tests {
                         "PUT" => {
                             store.lock().unwrap().files.insert(path, body.to_vec());
                             (StatusCode::CREATED, "").into_response()
+                        }
+                        "MOVE" => {
+                            let dest = headers
+                                .get("destination")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<reqwest::Url>().ok())
+                                .map(|u| u.path().trim_matches('/').to_string());
+                            let Some(dest) = dest else {
+                                return (StatusCode::BAD_REQUEST, "").into_response();
+                            };
+                            let Some(data) = store.lock().unwrap().files.remove(&path) else {
+                                return (StatusCode::NOT_FOUND, "").into_response();
+                            };
+                            store.lock().unwrap().files.insert(dest, data);
+                            (StatusCode::CREATED, "").into_response()
+                        }
+                        "DELETE" => {
+                            store.lock().unwrap().files.remove(&path);
+                            (StatusCode::NO_CONTENT, "").into_response()
                         }
                         "GET" | "HEAD" => {
                             let Some(data) = store.lock().unwrap().files.get(&path).cloned() else {
@@ -1387,6 +1524,7 @@ mod tests {
                     }
                     "PUT" => put_status.into_response(),
                     "DELETE" => StatusCode::NO_CONTENT.into_response(),
+                    "MOVE" => StatusCode::CREATED.into_response(),
                     "PROPFIND" => StatusCode::MULTI_STATUS.into_response(),
                     _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
                 }
@@ -1546,5 +1684,146 @@ mod tests {
         assert!(adapter.get_bytes("denied/file", 100).await.is_err());
         assert!(adapter.get_bytes("broken/file", 100).await.is_err());
         assert_eq!(adapter.get_bytes("ok/file", 100).await.unwrap().unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn webdav_probe_requires_move_and_cleans_probe_files() {
+        use axum::http::HeaderValue;
+        let files = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let shared = files.clone();
+        let app =
+            Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+                let files = shared.clone();
+                async move {
+                    let path = uri.path().trim_matches('/').to_string();
+                    match method.as_str() {
+                        "OPTIONS" => {
+                            let mut resp = StatusCode::OK.into_response();
+                            resp.headers_mut().insert("dav", HeaderValue::from_static("1, 2"));
+                            resp
+                        }
+                        "PUT" => {
+                            files.lock().unwrap().insert(path);
+                            (StatusCode::CREATED, "").into_response()
+                        }
+                        "MOVE" => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+                        "DELETE" => {
+                            files.lock().unwrap().remove(&path);
+                            (StatusCode::NO_CONTENT, "").into_response()
+                        }
+                        "PROPFIND" => (StatusCode::MULTI_STATUS, "").into_response(),
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let caps = adapter_with_client(&cfg, client()).probe().await;
+        assert!(caps.reachable && caps.webdav, "{caps:?}");
+        assert!(!caps.writable, "MOVE failure must make the remote not writable: {caps:?}");
+        assert!(files.lock().unwrap().is_empty(), "probe files were not cleaned up");
+    }
+
+    #[tokio::test]
+    async fn webdav_probe_reports_put_unauthorized_instead_of_hiding_it() {
+        use axum::http::HeaderValue;
+        let app = Router::new().fallback(|method: axum::http::Method| async move {
+            match method.as_str() {
+                "OPTIONS" => {
+                    let mut resp = StatusCode::OK.into_response();
+                    resp.headers_mut().insert("dav", HeaderValue::from_static("1, 2"));
+                    resp
+                }
+                "PUT" => (StatusCode::UNAUTHORIZED, "").into_response(),
+                "DELETE" => (StatusCode::NO_CONTENT, "").into_response(),
+                "MOVE" => (StatusCode::CREATED, "").into_response(),
+                "PROPFIND" => (StatusCode::MULTI_STATUS, "").into_response(),
+                _ => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let caps = adapter_with_client(&cfg, client()).probe().await;
+        assert!(!caps.writable, "{caps:?}");
+        assert!(
+            caps.error.as_deref().is_some_and(|e| e.contains("credentials")),
+            "bad credentials were hidden: {caps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_probe_does_not_accumulate_files_when_delete_is_refused() {
+        use axum::http::HeaderValue;
+        let files = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let shared = files.clone();
+        let app =
+            Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+                let files = shared.clone();
+                async move {
+                    let path = uri.path().trim_matches('/').to_string();
+                    match method.as_str() {
+                        "OPTIONS" => {
+                            let mut resp = StatusCode::OK.into_response();
+                            resp.headers_mut().insert("dav", HeaderValue::from_static("1, 2"));
+                            resp
+                        }
+                        "PUT" => {
+                            files.lock().unwrap().insert(path);
+                            (StatusCode::CREATED, "").into_response()
+                        }
+                        "MOVE" => {
+                            let mut files = files.lock().unwrap();
+                            if files.remove(&path) {
+                                files.insert("kara-sync-probe-moved".to_owned());
+                                (StatusCode::CREATED, "").into_response()
+                            } else {
+                                (StatusCode::NOT_FOUND, "").into_response()
+                            }
+                        }
+                        "DELETE" => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+                        "PROPFIND" => (StatusCode::MULTI_STATUS, "").into_response(),
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = RemoteStorageConfig {
+            mode: RemoteStorageMode::Webdav,
+            url: format!("http://{addr}"),
+            token: None,
+            username: None,
+            password: None,
+        };
+        let adapter = adapter_with_client(&cfg, client());
+        for _ in 0..4 {
+            let caps = adapter.probe().await;
+            assert!(caps.writable, "{caps:?}");
+        }
+        let left = files.lock().unwrap();
+        assert!(left.len() <= 2, "probe files accumulated: {left:?}");
     }
 }
