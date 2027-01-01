@@ -109,6 +109,126 @@ async fn export_fetches_evicted_media_and_fails_explicitly() {
     s.stop().await;
 }
 
+/// A multi-song export skips only the song whose media is missing, with remote storage off and on;
+/// a missing cover is optional and never drops a song.
+#[tokio::test]
+async fn export_skips_one_bad_song_and_keeps_the_others() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    std::fs::remove_file(lib.join("song-1/instrumental.flac")).unwrap();
+    // Song-2 claims a cover that does not exist on disk or in remote storage.
+    let song2 = lib.join("song-2/song.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&song2).unwrap()).unwrap();
+    v["cover"] = json!({"path": "cover.jpg", "mime": "image/jpeg", "bytes": 4.0, "gain_db": 0.0});
+    std::fs::write(&song2, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    // Remote storage off: missing media is a per-song skip, not a whole-export error.
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    let export = |ids: Value, video: bool| {
+        let s = &s;
+        let o = &o;
+        async move {
+            s.post(
+                "/songs/export",
+                Some(o),
+                json!({"song_ids": ids, "playlist_id": null, "video": video, "original": false}),
+            )
+            .await
+        }
+    };
+    let (st, e) = export(json!(["song-0", "song-1"]), false).await;
+    assert_eq!(st, 201, "{e}");
+    assert_eq!(e["skipped"].as_array().unwrap().len(), 1, "{e}");
+    assert_eq!(e["skipped"][0]["song_id"], "song-1");
+    let u = e["download_url"].as_str().unwrap().strip_prefix("/api/v1").unwrap();
+    let r = s.req(Method::GET, u).bearer_auth(&o).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(!r.bytes().await.unwrap().is_empty());
+
+    // No song can be exported: fail with the per-song error.
+    let (st, e) = export(json!(["song-1"]), false).await;
+    assert_ne!(st, 201, "{e}");
+    assert_eq!(e["code"], "not_found");
+
+    // The missing cover does not block or skip its song.
+    let (st, e) = export(json!(["song-2"]), false).await;
+    assert_eq!(st, 201, "{e}");
+    assert!(e["skipped"].as_array().unwrap().is_empty(), "{e}");
+    s.stop().await;
+
+    // Remote storage on: a remote 404 for the missing file also skips only that song.
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    std::fs::remove_file(lib.join("song-1/instrumental.flac")).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, SeqCst);
+                if id == "song-0" && name == "instrumental.flac" {
+                    return (StatusCode::OK, b"remote-instrumental".to_vec()).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve(router).await;
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    let (st, e) = s
+        .post(
+            "/songs/export",
+            Some(&o),
+            json!({"song_ids": ["song-0", "song-1"], "playlist_id": null, "video": false, "original": false}),
+        )
+        .await;
+    assert_eq!(st, 201, "{e}");
+    assert_eq!(e["skipped"].as_array().unwrap().len(), 1, "{e}");
+    assert_eq!(e["skipped"][0]["song_id"], "song-1");
+    assert_eq!(e["skipped"][0]["error"]["code"], "not_found");
+    assert!(hits.load(SeqCst) >= 1);
+    s.stop().await;
+}
+
+/// A chart file the song claims to have is required: a remote 404 must not silently drop lyrics.
+#[tokio::test]
+async fn export_fails_when_a_claimed_chart_is_missing() {
+    let dir = temp();
+    let lib = dir.join("library");
+    fixtures(&lib);
+    std::fs::remove_file(lib.join("song-0/chart.json")).unwrap();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| async move {
+            if name == "chart.json" {
+                return (StatusCode::NOT_FOUND, "missing").into_response();
+            }
+            (StatusCode::NOT_FOUND, "missing").into_response()
+        }),
+    );
+    let url = serve(router).await;
+    let s = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    let (o, _) = s.owner().await;
+    remote_source(&s, &o, url).await;
+    let (st, e) = s
+        .post(
+            "/songs/export",
+            Some(&o),
+            json!({"song_ids": ["song-0"], "playlist_id": null, "video": false, "original": false}),
+        )
+        .await;
+    assert_ne!(st, 201, "{e}");
+    assert_eq!(e["code"], "not_found", "{e}");
+    s.stop().await;
+}
+
 /// One slow remote chart fetch must not hold the global chart lock while another song is edited.
 #[tokio::test]
 async fn remote_chart_fetch_does_not_hold_the_chart_lock() {

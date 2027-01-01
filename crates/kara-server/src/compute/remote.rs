@@ -306,8 +306,12 @@ impl Remote {
             })
             .await
             .unwrap_or_default();
+        let mut resume = Vec::new();
         for r in recs.iter().filter_map(|j| serde_json::from_str::<Rec>(j).ok()) {
             let (id, run) = (r.job.id.clone(), active(&r.job) && r.inner_id.is_none());
+            let hold = run
+                && r.redo.as_ref().is_some_and(|s| s.iter().any(needs_models))
+                && r.job.song_id.is_some();
             self.lock().insert(
                 id.clone(),
                 Work {
@@ -319,12 +323,42 @@ impl Remote {
                 },
             );
             if run {
-                self.spawn(id);
+                resume.push((id, hold));
             }
+        }
+        for (id, hold) in resume {
+            // A redo job handed to another computer needs the original recording again after a
+            // restart; take the hold back before it runs so eviction cannot remove it.
+            if hold {
+                self.resume_original_hold(&id).await;
+            }
+            self.spawn(id);
         }
         self.catch_up().await;
         self.resume_sync().await;
         tokio::spawn(me.follow_library());
+    }
+    /// Fetches and holds the original recording of a resumed reprocessing job.
+    async fn resume_original_hold(&self, id: &str) {
+        let Some(song) = self.lock().get(id).and_then(|w| {
+            (w.rec.inner_id.is_none() && active(&w.rec.job))
+                .then(|| w.rec.job.song_id.clone())
+                .flatten()
+        }) else {
+            return;
+        };
+        match self.hold_original(&song).await {
+            Ok(Some(h)) => {
+                let g = self.lock();
+                let Some(w) = g.get(id).filter(|w| w.rec.inner_id.is_none() && active(&w.rec.job))
+                else {
+                    return;
+                };
+                w.holds.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("resume {id}: cannot fetch the original: {e}"),
+        }
     }
     async fn forward(&self, e: ImportEvent) {
         let _order = self.handover.read().await;
@@ -391,6 +425,10 @@ impl Remote {
             f(&mut w.rec);
             if w.rec.job.state != JobState::WaitingForGpu {
                 w.rec.job.gpu = None;
+            }
+            // A finished or locally taken-over job no longer needs its original kept on disk.
+            if !active(&w.rec.job) || w.rec.inner_id.is_some() {
+                w.holds.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
             w.rec.clone()
         };
@@ -1819,12 +1857,29 @@ impl ImportService for Remote {
         by: Option<Id>,
     ) -> SvcResult<ImportJob> {
         self.not_away(song)?;
+        // Check first whether another computer will do the work, so a local job never fetches the
+        // original from remote storage (a storage outage must not fail work that does not need it).
+        if !stages.iter().any(needs_models) || !self.hands_out().await {
+            return self.redo_here(song, stages, by).await;
+        }
+        let i = song.to_string();
+        let s = self
+            .read(move |c| library::get(c, &i))
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+        let whole = s.mode == ImportMode::Simple || stages.contains(&Stage::Separate);
+        if s.away
+            || !whole && self.capable().await
+            || !s.stems.contains_key(StemKind::Original.key())
+        {
+            return self.redo_here(song, stages, by).await;
+        }
         // A compute host starts from the recording. It may have been evicted from remote storage,
         // so fetch and hold it before `redo_away` checks whether it is here; otherwise the song
         // silently falls back to processing on this machine.
-        let hold =
-            if stages.iter().any(needs_models) { self.hold_original(song).await? } else { None };
+        let hold = self.hold_original(song).await?;
         let Some(req) = self.redo_away(song, &stages).await? else {
+            drop(hold);
             return self.redo_here(song, stages, by).await;
         };
         let busy = |j: &ImportJob| active(j) && j.song_id.as_deref() == Some(song);

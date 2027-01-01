@@ -405,6 +405,7 @@ async fn maintenance(app: AppState) {
     loop {
         tokio::select! { _ = app.shutdown.cancelled() => return, _ = every.tick() => {} }
         app.media_cache.enforce_limit(&app.library()).await;
+        app.share.prune();
         if let Err(e) = app.db.write(profiles::purge).await {
             tracing::warn!("purge: {e}");
         }

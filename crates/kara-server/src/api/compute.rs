@@ -25,6 +25,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
+use futures_util::StreamExt;
 use kara_core::*;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -333,7 +334,12 @@ pub async fn events(
     });
     Ok(Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response())
 }
-fn send((f, etag): (Download, String), method: &Method, headers: &HeaderMap) -> Response {
+fn send(
+    (f, etag): (Download, String),
+    method: &Method,
+    headers: &HeaderMap,
+    hold: crate::media_cache::MediaCacheHold,
+) -> Response {
     let c = Content {
         len: f.bytes,
         etag,
@@ -344,7 +350,13 @@ fn send((f, etag): (Download, String), method: &Method, headers: &HeaderMap) -> 
     };
     match files::plan(method, headers, c) {
         Ok((status, h, start, size)) => {
-            (status, h, Raw::from_stream((f.open)(start, start + size))).into_response()
+            let stream = (f.open)(start, start + size);
+            // Keep the song's files from being evicted while this response is being sent.
+            let held =
+                futures_util::stream::unfold((stream, hold), |(mut stream, hold)| async move {
+                    stream.next().await.map(|item| (item, (stream, hold)))
+                });
+            (status, h, Raw::from_stream(held)).into_response()
         }
         Err(r) => r,
     }
@@ -361,7 +373,8 @@ pub async fn job_archive(
         .song_id
         .filter(|_| j.state == JobState::Done)
         .ok_or_else(|| AppError::conflict("import is not finished"))?;
-    Ok(send(share::archive(&app, &song).await?, &method, &headers))
+    let hold = app.media_cache.hold(&song);
+    Ok(send(share::archive(&app, &song).await?, &method, &headers, hold))
 }
 pub async fn song_archive(
     State(app): State<AppState>,
@@ -371,7 +384,8 @@ pub async fn song_archive(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     share::may_download(&app, &me, &id).await?;
-    Ok(send(share::archive(&app, &id).await?, &method, &headers))
+    let hold = app.media_cache.hold(&id);
+    Ok(send(share::archive(&app, &id).await?, &method, &headers, hold))
 }
 #[derive(serde::Deserialize)]
 pub struct Known {

@@ -50,15 +50,16 @@ pub struct Skipped {
 ///
 /// `collect()` in the pipeline leaves out any file it cannot find on disk, so exporting a song whose
 /// media has been evicted would silently produce an incomplete `.kara`. Every caller that builds an
-/// archive goes through here: each selected file is fetched (or the export fails), and the songs
-/// stay held until the returned guards are dropped so eviction cannot remove a file while the
-/// archive is still being streamed.
+/// archive goes through here: each selected file is fetched (or that song is reported in
+/// `skipped`), and the songs stay held until the returned guards are dropped so eviction cannot
+/// remove a file while the archive is still being streamed. A cover is optional and does not block
+/// an export; a missing chart/f0 that the song claims to have does.
 pub(crate) async fn export_held(
     db: &crate::db::Db,
     cache: &crate::media_cache::MediaCache,
     lib: &std::path::Path,
     archives: &dyn crate::services::Archives,
-    o: ExportOptions,
+    mut o: ExportOptions,
     name: Option<String>,
 ) -> ApiResult<(Download, Vec<crate::media_cache::MediaCacheHold>)> {
     let ids = o.song_ids.clone();
@@ -66,26 +67,87 @@ pub(crate) async fn export_held(
         .read(move |c| ids.iter().map(|i| library::need(c, i)).collect::<ApiResult<Vec<_>>>())
         .await?;
     let mut holds = Vec::with_capacity(songs.len());
+    let mut good = Vec::with_capacity(songs.len());
+    let mut skipped: Vec<(Id, ApiError)> = Vec::new();
     for song in &songs {
-        let id = &song.id;
-        holds.push(cache.hold(id));
-        cache.ensure_optional(lib, id, "chart.json").await?;
-        cache.ensure_optional(lib, id, "f0.json").await?;
-        for asset in kara_pipeline::archive::export_asset_names(song, &o) {
-            let path = cache.ensure(lib, id, &asset).await.map_err(|e| {
+        match prepare_song(cache, lib, song, &o).await {
+            Ok(mut song_holds) => {
+                holds.append(&mut song_holds);
+                good.push(song.id.clone());
+            }
+            Err(e) => skipped.push((song.id.clone(), e.0)),
+        }
+    }
+    if good.is_empty() {
+        let (id, mut err) = skipped
+            .into_iter()
+            .next()
+            .expect("an empty export option list is already rejected by the callers");
+        err.message = format!("song {id}: {}", err.message);
+        return Err(AppError(err));
+    }
+    o.song_ids = good;
+    let mut d = archives.export(o, name).await?;
+    d.skipped.extend(skipped);
+    Ok((d, holds))
+}
+
+/// Prepares one song for an archive: fetches its metadata and selected media, and keeps it held
+/// until the returned guards are dropped.
+async fn prepare_song(
+    cache: &crate::media_cache::MediaCache,
+    lib: &std::path::Path,
+    song: &Song,
+    o: &ExportOptions,
+) -> ApiResult<Vec<crate::media_cache::MediaCacheHold>> {
+    let id = &song.id;
+    let holds = vec![cache.hold(id)];
+    let needed = [
+        ("chart.json", song.readiness.lyrics || song.readiness.timing || song.readiness.melody),
+        ("f0.json", song.readiness.melody),
+    ];
+    for (name, required) in needed {
+        match cache.ensure(lib, id, name).await {
+            Ok(path) => {
+                if required && !path.is_file() {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        format!("cannot export: {name} is missing and cannot be fetched"),
+                    ));
+                }
+            }
+            Err(e) if e.0.code == ErrorCode::NotFound => {
+                if required {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        format!("cannot export: {name} is missing and cannot be fetched"),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let cover = song.cover.as_ref().map(|c| c.path.as_str());
+    for asset in kara_pipeline::archive::export_asset_names(song, o) {
+        let optional = cover == Some(asset.as_str());
+        match cache.ensure(lib, id, &asset).await {
+            Ok(path) => {
+                if !path.is_file() && !optional {
+                    return Err(AppError::new(
+                        ErrorCode::NotFound,
+                        format!("cannot export: {asset} is missing and cannot be fetched"),
+                    ));
+                }
+            }
+            Err(e) if optional && e.0.code == ErrorCode::NotFound => {}
+            Err(e) => {
                 let mut err = e.0;
                 err.message = format!("cannot load {asset} for the archive: {}", err.message);
-                AppError(err)
-            })?;
-            if !path.is_file() {
-                return Err(AppError::new(
-                    ErrorCode::NotFound,
-                    format!("cannot export: {asset} is missing and cannot be fetched"),
-                ));
+                return Err(AppError(err));
             }
         }
     }
-    Ok((archives.export(o, name).await?, holds))
+    Ok(holds)
 }
 
 pub async fn export(

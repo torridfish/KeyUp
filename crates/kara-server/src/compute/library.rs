@@ -14,7 +14,7 @@
 //! downloaded.
 use super::{
     SongList, SongRef, Stored,
-    client::{self, Host, temporary},
+    client::{self, Host, temporary, temporary_source},
     remote::Remote,
     revision,
     sync::have,
@@ -599,7 +599,7 @@ impl Remote {
             match sent {
                 Ok(_) => tracing::info!(song = %id, "stored in the library"),
                 Err(e)
-                    if temporary(&e)
+                    if temporary_source(&e)
                         || matches!(e.code, ErrorCode::Unauthorized | ErrorCode::DiskFull) =>
                 {
                     return Err(e);

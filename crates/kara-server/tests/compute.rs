@@ -2057,3 +2057,247 @@ async fn an_existing_library_has_no_limit_until_one_is_chosen() {
     away.stop().await;
     home.stop().await;
 }
+
+async fn serve_router(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn shared_archive(p: &Pair, token: &str, id: &str) -> (u16, Vec<u8>) {
+    let r = p
+        .home
+        .req(Method::GET, &format!("/compute/songs/{id}/archive"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    (status, r.bytes().await.unwrap().to_vec())
+}
+
+/// A shared archive does not pin its song after the download, and if its files have been evicted
+/// the cached archive is prepared again instead of streaming from missing files.
+#[tokio::test]
+async fn shared_archives_are_rebuilt_after_their_media_is_gone() {
+    let p = paired().await;
+    assert_eq!(
+        p.home.call(Method::PATCH, "/compute/share", Some(&p.h), json!({"library": true})).await.0,
+        200
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((id, name)): AxumPath<(String, String)>| {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, SeqCst);
+                if name == "instrumental.flac" {
+                    return (StatusCode::OK, format!("remote-{id}-{name}").into_bytes())
+                        .into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve_router(router).await;
+    let (st, v) = p
+        .home
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&p.h),
+            json!({"remote_storage": {"enabled": true, "url": url, "cache_songs": 1}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let lib = p.home.dir.join("library");
+    for id in ["song-0", "song-1", "song-2"] {
+        std::fs::remove_file(lib.join(id).join("instrumental.flac")).unwrap();
+    }
+    let t = token(&p.away);
+    let (status, body) = shared_archive(&p, &t, "song-0").await;
+    assert_eq!(status, 200);
+    assert!(
+        body.windows(b"remote-song-0-instrumental.flac".len())
+            .any(|w| w == b"remote-song-0-instrumental.flac")
+    );
+    let before = hits.load(SeqCst);
+    // Simulate the media cache evicting song-0 while its prepared archive is still cached.
+    std::fs::remove_file(lib.join("song-0/instrumental.flac")).unwrap();
+    let (status, body) = shared_archive(&p, &t, "song-0").await;
+    assert_eq!(status, 200);
+    assert!(hits.load(SeqCst) > before, "the cached archive was not rebuilt");
+    assert!(
+        body.windows(b"remote-song-0-instrumental.flac".len())
+            .any(|w| w == b"remote-song-0-instrumental.flac")
+    );
+    // Sharing several songs with cache_songs=1 still serves each archive.
+    for id in ["song-1", "song-2"] {
+        let (status, body) = shared_archive(&p, &t, id).await;
+        assert_eq!(status, 200, "{id}");
+        assert!(!body.is_empty());
+    }
+    p.home.stop().await;
+    p.away.stop().await;
+}
+
+/// A short remote-storage outage while uploading a new song does not make it permanently refused:
+/// the background sync tries again once storage recovers.
+#[tokio::test]
+async fn library_uploads_recover_after_a_storage_outage() {
+    let (home, away) = (start(Opts::default()).await, start(Opts::default()).await);
+    template(&home);
+    template(&away);
+    let ((h, _), (a, _)) = (home.owner().await, away.owner().await);
+    let id = made(&away, &a, "Outage").await;
+    let song_dir = away.dir.join("library").join(&id);
+    let mut files = std::collections::HashMap::new();
+    for e in std::fs::read_dir(&song_dir).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().unwrap().is_file() {
+            files.insert(name.clone(), std::fs::read(e.path()).unwrap());
+            if name.ends_with(".flac") {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+        }
+    }
+    let fail = Arc::new(AtomicBool::new(true));
+    let f = fail.clone();
+    let files = Arc::new(files);
+    let fs = files.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let f = f.clone();
+            let fs = fs.clone();
+            async move {
+                if f.load(SeqCst) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "outage").into_response();
+                }
+                match fs.get(&name) {
+                    Some(b) => (StatusCode::OK, b.clone()).into_response(),
+                    None => (StatusCode::NOT_FOUND, "missing").into_response(),
+                }
+            }
+        }),
+    );
+    let url = serve_router(router).await;
+    let (st, v) = away
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&a),
+            json!({"remote_storage": {"enabled": true, "url": url, "cache_songs": 4}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let at = format!("127.0.0.1:{}", home.port);
+    let (st, v) = join(&away, &a, &home, &h, &at, &["library"], "on_demand").await;
+    assert_eq!(st, 200, "{v}");
+    // Include songs added before connecting.
+    assert_eq!(away.post("/compute/library/sync", Some(&a), json!({"older": true})).await.0, 200);
+    until("the storage outage is reported", async || {
+        away.get("/compute/library", Some(&a)).await.1["error"]["code"] == "source_unavailable"
+    })
+    .await;
+    assert!(listed(&home, &h, "Outage").await.is_none());
+    fail.store(false, SeqCst);
+    until("the song is uploaded after recovery", async || {
+        listed(&home, &h, "Outage").await.is_some()
+    })
+    .await;
+    home.stop().await;
+    away.stop().await;
+}
+
+/// A local reprocess job with no compute host does not touch remote storage for the original.
+#[tokio::test]
+async fn local_reprocess_does_not_fetch_from_remote_storage() {
+    let s = start(Opts::default()).await;
+    template(&s);
+    let (o, _) = s.owner().await;
+    simple(&s, "song-mine", "Local").await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, _name)): AxumPath<(String, String)>| {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, SeqCst);
+                (StatusCode::INTERNAL_SERVER_ERROR, "outage").into_response()
+            }
+        }),
+    );
+    let url = serve_router(router).await;
+    let (st, v) = s
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&o),
+            json!({"remote_storage": {"enabled": true, "url": url, "cache_songs": 4}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    std::fs::remove_file(s.dir.join("library/song-mine/original.flac")).unwrap();
+    let (st, j) =
+        s.post("/songs/song-mine/reprocess", Some(&o), json!({"stages": ["transcribe"]})).await;
+    assert_eq!(st, 202, "{j}");
+    assert_eq!(hits.load(SeqCst), 0, "the local job fetched the original from storage");
+    s.stop().await;
+}
+
+/// After a restart a resumed reprocessing job fetches and holds the evicted original again.
+#[tokio::test]
+async fn resumed_reprocess_fetches_the_original_again() {
+    let p = paired().await;
+    simple(&p.away, "song-mine", "Again").await;
+    let original = std::fs::read(p.away.dir.join("library/song-mine/original.flac")).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = Router::new().route(
+        "/{id}/{name}",
+        get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+            let (h, original) = (h.clone(), original.clone());
+            async move {
+                if name == "original.flac" {
+                    h.fetch_add(1, SeqCst);
+                    return (StatusCode::OK, original).into_response();
+                }
+                (StatusCode::NOT_FOUND, "missing").into_response()
+            }
+        }),
+    );
+    let url = serve_router(router).await;
+    let (st, v) = p
+        .away
+        .call(
+            Method::PATCH,
+            "/settings",
+            Some(&p.a),
+            json!({"remote_storage": {"enabled": true, "url": url, "cache_songs": 4}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    std::fs::remove_file(p.away.dir.join("library/song-mine/original.flac")).unwrap();
+    p.link.set(false);
+    let (st, j) = p.away.post("/songs/song-mine/reprocess", Some(&p.a), all_stages()).await;
+    assert_eq!(st, 202, "{j}");
+    poll("waiting", &p.away, &job(&j), &p.a, |v| v["state"] == "waiting_for_host").await;
+    let before = hits.load(SeqCst);
+    assert!(before >= 1, "the first hold did not fetch the original");
+    let dir = p.away.pause().await;
+    let _ = std::fs::remove_file(dir.join("library/song-mine/original.flac"));
+    p.link.set(true);
+    let away = start(Opts { dir: Some(dir), ..Default::default() }).await;
+    poll("resumed", &away, &job(&j), &p.a, |v| v["state"] == "done").await;
+    assert!(hits.load(SeqCst) > before, "the resumed job did not fetch the original again");
+    away.stop().await;
+    p.home.stop().await;
+}
