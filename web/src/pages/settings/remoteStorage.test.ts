@@ -81,23 +81,24 @@ describe('remote storage settings', () => {
 
   it('is searchable from the settings page', () => {
     const found = find('remote storage', true);
-    expect(found.map((x) => x.section)).toContain('remote_storage');
-    expect(
-      found
-        .filter((x) => x.section === 'remote_storage')
-        .map((x) => x.id)
-        .sort(),
-    ).toEqual([
-      'remote_actions',
-      'remote_cache_songs',
-      'remote_enabled',
-      'remote_mode',
-      'remote_password',
-      'remote_status',
-      'remote_token',
-      'remote_url',
-      'remote_username',
-    ]);
-    expect(find('webdav sync', true).map((x) => x.section)).toContain('remote_storage');
+    expect(found.map((x) => x.section)).toContain('library');
+    const ids = found
+      .filter((x) => x.section === 'library')
+      .map((x) => x.id)
+      .sort();
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        'remote_actions',
+        'remote_cache_songs',
+        'remote_enabled',
+        'remote_mode',
+        'remote_password',
+        'remote_status',
+        'remote_token',
+        'remote_url',
+        'remote_username',
+      ]),
+    );
+    expect(find('webdav sync', true).map((x) => x.section)).toContain('library');
   });
 });

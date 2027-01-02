@@ -7,6 +7,8 @@
   import { bytes } from '@/lib/ui/format';
   import Stepper from '@/lib/ui/Stepper.svelte';
   import Backup from './Backup.svelte';
+  import RemoteStorage from './RemoteStorage.svelte';
+  import { clampCacheSongs, REMOTE_CACHE_MAX, REMOTE_CACHE_MIN } from './remoteStorage';
   import Row from './Row.svelte';
   import { label } from './sections';
   import { biggestSongs, groups, part, PARTS, sameDisk } from './storage';
@@ -129,7 +131,7 @@
       </ul>{/if}
   {/if}
 </Row>
-<Row id="limit">
+<Row id="limit" stack>
   <Stepper
     label={label('limit')}
     min={0}
@@ -139,7 +141,16 @@
     format={(v) => (v ? t('settings.library.limit_gb', { n: v }) : t('settings.library.no_limit'))}
     onchange={(v) => store.save({ import: { storage_limit_gb: v || null } })}
   />
+  <Stepper
+    label={label('remote_cache_songs')}
+    min={REMOTE_CACHE_MIN}
+    max={REMOTE_CACHE_MAX}
+    value={clampCacheSongs(s.remote_storage.cache_songs)}
+    format={(v) => t('settings.remote.cache_songs', { n: v })}
+    onchange={(v) => store.save({ remote_storage: { cache_songs: clampCacheSongs(v) } })}
+  />
 </Row>
+<RemoteStorage />
 <Backup />
 
 <style>

@@ -13,17 +13,8 @@
   import { t, type Key } from '@/lib/i18n';
   import Button from '@/lib/ui/Button.svelte';
   import Segmented from '@/lib/ui/Segmented.svelte';
-  import Stepper from '@/lib/ui/Stepper.svelte';
   import Row from './Row.svelte';
-  import {
-    canWrite,
-    capabilityState,
-    clampCacheSongs,
-    patch,
-    REMOTE_CACHE_MAX,
-    REMOTE_CACHE_MIN,
-    urlProblem,
-  } from './remoteStorage';
+  import { canWrite, patch, urlProblem } from './remoteStorage';
   import { label } from './sections';
   import { errorText, store } from './store.svelte';
   import Switch from './Switch.svelte';
@@ -32,21 +23,14 @@
   const r = $derived(store.s!.remote_storage);
   const check = (v: string) => (urlProblem(v) === null ? null : t('settings.remote.url_bad'));
   let status = $state<RemoteStorageStatus | null>(null);
-  const configured = $derived(
-    !!status?.configured || (!!r.enabled && !!r.url.trim()),
-  );
-  const shownUrl = $derived(
-    !!r.enabled && !!r.url.trim() ? r.url.trim() : (status?.url ?? ''),
-  );
-  const shownMode = $derived(
-    !!r.enabled && !!r.url.trim() ? r.mode : (status?.mode ?? r.mode),
-  );
+  const configured = $derived(!!status?.configured || (!!r.enabled && !!r.url.trim()));
+  const shownUrl = $derived(!!r.enabled && !!r.url.trim() ? r.url.trim() : (status?.url ?? ''));
+  const shownMode = $derived(!!r.enabled && !!r.url.trim() ? r.mode : (status?.mode ?? r.mode));
   let caps = $state<StorageCapabilities | null>(null);
   let report = $state<SyncReport | null>(null);
   let job = $state<SyncJobStatus | null>(null);
   let busy = $state<'' | 'probe' | 'prefetch' | 'sync' | 'upload' | 'resolve'>('');
   let failure = $state<string | null>(null);
-  const cap = $derived(caps ? capabilityState(caps) : shownMode === 'http' ? 'read_only' : 'unknown');
   const write = $derived(canWrite(shownMode, caps));
 
   async function refreshStatus() {
@@ -233,16 +217,6 @@
     </Button>
   {/if}
 </TextRow>
-<Row id="remote_cache_songs">
-  <Stepper
-    label={label('remote_cache_songs')}
-    min={REMOTE_CACHE_MIN}
-    max={REMOTE_CACHE_MAX}
-    value={clampCacheSongs(r.cache_songs)}
-    format={(v) => t('settings.remote.cache_songs', { n: v })}
-    onchange={(v) => save(patch({ cache_songs: clampCacheSongs(v) }))}
-  />
-</Row>
 
 <Row id="remote_status" stack>
   <div class="remote-status">
@@ -264,14 +238,9 @@
         {t('settings.remote.auth_none')}
       {/if}
     </p>
-    <div class="badges">
-      <span class="badge" data-state={cap}>
-        {t(`settings.remote.mode_${shownMode}` as Key)} · {t(`settings.remote.cap_${cap}` as Key)}
-      </span>
-      {#if caps?.error}
-        <span class="badge bad">{caps.error}</span>
-      {/if}
-    </div>
+    {#if caps?.error}
+      <div class="badges"><span class="badge bad">{caps.error}</span></div>
+    {/if}
     {#if job?.running}
       <p class="job" role="status">
         {t('settings.remote.running', { done: job.songs_done, total: job.songs_total })}
@@ -367,10 +336,18 @@
 
 <Row id="remote_actions" stack>
   <div class="actions">
-    <Button busy={busy === 'probe'} disabled={!!busy || !!job?.running} onclick={() => run('probe')}>
+    <Button
+      busy={busy === 'probe'}
+      disabled={!!busy || !!job?.running}
+      onclick={() => run('probe')}
+    >
       {t('settings.remote.probe')}
     </Button>
-    <Button busy={busy === 'prefetch'} disabled={!!busy || !!job?.running} onclick={() => run('prefetch')}>
+    <Button
+      busy={busy === 'prefetch'}
+      disabled={!!busy || !!job?.running}
+      onclick={() => run('prefetch')}
+    >
       {t('settings.remote.prefetch')}
     </Button>
     <Button
@@ -381,7 +358,11 @@
     >
       {t('settings.remote.sync')}
     </Button>
-    <Button busy={busy === 'upload'} disabled={!!busy || !!job?.running || !write} onclick={() => run('upload')}>
+    <Button
+      busy={busy === 'upload'}
+      disabled={!!busy || !!job?.running || !write}
+      onclick={() => run('upload')}
+    >
       {t('settings.remote.upload')}
     </Button>
     {#if job?.running}
@@ -390,11 +371,6 @@
       </Button>
     {/if}
   </div>
-  {#if shownMode === 'http'}
-    <small>{t('settings.remote.http_readonly_hint')}</small>
-  {:else if caps && !write}
-    <small>{t('settings.remote.not_writable_hint')}</small>
-  {/if}
 </Row>
 
 <style>
@@ -430,10 +406,6 @@
     font-weight: 700;
     font-size: var(--t-xs);
   }
-  .badge[data-state='writable'] {
-    background: color-mix(in srgb, var(--ok, #3ba55d) 25%, transparent);
-  }
-  .badge[data-state='unreachable'],
   .badge.bad {
     background: color-mix(in srgb, var(--bad) 22%, transparent);
   }
@@ -493,11 +465,5 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
-  }
-  .actions + small {
-    display: block;
-    margin-top: 8px;
-    color: var(--ink-2);
-    font-size: var(--t-xs);
   }
 </style>

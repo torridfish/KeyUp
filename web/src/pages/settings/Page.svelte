@@ -17,7 +17,6 @@
   import Network from './Network.svelte';
   import Party from './Party.svelte';
   import Preview from './Preview.svelte';
-  import RemoteStorage from './RemoteStorage.svelte';
   import Scenario from './Scenario.svelte';
   import Scoring from './Scoring.svelte';
   import Share from './Share.svelte';
@@ -38,7 +37,6 @@
     party: Party,
     users: Users,
     library: Library,
-    remote_storage: RemoteStorage,
     api: ApiInfo,
     about: About,
   };
