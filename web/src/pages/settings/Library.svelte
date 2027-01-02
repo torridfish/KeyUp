@@ -131,7 +131,7 @@
       </ul>{/if}
   {/if}
 </Row>
-<Row id="limit" stack>
+<Row id="limit">
   <Stepper
     label={label('limit')}
     min={0}
@@ -141,6 +141,8 @@
     format={(v) => (v ? t('settings.library.limit_gb', { n: v }) : t('settings.library.no_limit'))}
     onchange={(v) => store.save({ import: { storage_limit_gb: v || null } })}
   />
+</Row>
+<Row id="remote_cache_songs">
   <Stepper
     label={label('remote_cache_songs')}
     min={REMOTE_CACHE_MIN}

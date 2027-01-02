@@ -33,6 +33,28 @@
   let failure = $state<string | null>(null);
   let probe = $state<'ok' | 'fail' | null>(null);
   const write = $derived(canWrite(shownMode, caps));
+  let authOpen = $state(false);
+  let webdavAuth = $state<'basic' | 'bearer' | null>(null);
+  const hasBasic = $derived(!!r.username.trim());
+  const modeHasAuth = $derived(r.mode === 'http' ? r.has_token : hasBasic || r.has_token);
+  const authMethod = $derived(
+    webdavAuth ?? (hasBasic ? 'basic' : r.has_token ? 'bearer' : 'basic'),
+  );
+  const showAuth = $derived(authOpen || modeHasAuth);
+
+  async function chooseMode(v: RemoteStorageMode) {
+    webdavAuth = null;
+    authOpen = false;
+    await save(patch({ mode: v }));
+  }
+  function chooseWebdavAuth(v: string) {
+    webdavAuth = v === 'bearer' ? 'bearer' : 'basic';
+  }
+  async function removeSignIn() {
+    authOpen = false;
+    webdavAuth = null;
+    await save(patch({ username: '', token: null, password: null }));
+  }
 
   async function refreshStatus() {
     const st = await upkeep.remoteStatus();
@@ -64,6 +86,7 @@
     if (busy || job?.running) return;
     busy = kind;
     failure = null;
+    probe = null;
     try {
       // Wait for pending settings saves so syncing uses the URL or mode just typed.
       const saved = await store.settled();
@@ -158,17 +181,6 @@
 </script>
 
 <Switch id="remote_enabled" checked={r.enabled} onchange={(v) => save(patch({ enabled: v }))} />
-<Row id="remote_mode">
-  <Segmented
-    label={label('remote_mode')}
-    value={r.mode}
-    options={(['http', 'webdav'] as RemoteStorageMode[]).map((v) => ({
-      value: v,
-      label: t(`settings.remote.mode_${v}` as Key),
-    }))}
-    onchange={(v) => save(patch({ mode: v }))}
-  />
-</Row>
 <TextRow
   id="remote_url"
   value={r.url}
@@ -180,206 +192,246 @@
       errors: { invalid_input: t('settings.remote.url_bad') },
     })}
 />
-{#if r.mode === 'webdav'}
-  <TextRow
-    id="remote_username"
-    value={r.username}
-    placeholder={t('settings.remote.username_placeholder')}
-    onsave={(v) => save(patch({ username: v }))}
-  />
-  <TextRow
-    id="remote_password"
-    value=""
-    type="password"
-    placeholder={r.has_password
-      ? t('settings.remote.password_placeholder')
-      : t('settings.remote.password_new_placeholder')}
-    clear
-    onsave={(v) => save(patch({ password: v }))}
-  >
-    {#if r.has_password}
-      <Button variant="soft" onclick={() => save(patch({ password: null }))}>
-        {t('settings.remote.remove_password')}
-      </Button>
-    {/if}
-  </TextRow>
-{/if}
-<TextRow
-  id="remote_token"
-  value=""
-  type="password"
-  placeholder={r.has_token
-    ? t('settings.remote.token_placeholder')
-    : t('settings.remote.token_new_placeholder')}
-  clear
-  onsave={(v) => save(patch({ token: v }))}
->
-  {#if r.has_token}
-    <Button variant="soft" onclick={() => save(patch({ token: null }))}>
-      {t('settings.remote.remove')}
-    </Button>
-  {/if}
-</TextRow>
-
-<Row id="remote_status" stack>
-  <div class="remote-status">
-    <p class="summary" data-configured={configured}>
-      {configured
-        ? t('settings.remote.configured_summary', {
-            url: shownUrl,
-            mode: t(`settings.remote.mode_${shownMode}` as Key),
-          })
-        : t('settings.remote.not_configured')}
-    </p>
-    <p class="auth-summary">
-      {#if r.username.trim()}
-        {t('settings.remote.auth_basic', { username: r.username.trim() })}
-        {r.has_password ? t('settings.remote.password_stored') : t('settings.remote.no_password')}
-      {:else if r.has_token}
-        {t('settings.remote.auth_token')}
+{#if r.url.trim()}
+  <Row id="remote_mode">
+    <Segmented
+      label={label('remote_mode')}
+      value={r.mode}
+      options={(['http', 'webdav'] as RemoteStorageMode[]).map((v) => ({
+        value: v,
+        label: t(`settings.remote.mode_${v}` as Key),
+      }))}
+      onchange={(v) => chooseMode(v)}
+    />
+  </Row>
+  {#if showAuth}
+    {#if r.mode === 'webdav'}
+      <div class="auth-method">
+        <Segmented
+          label={t('settings.remote.auth_method')}
+          value={authMethod}
+          options={[
+            { value: 'basic', label: t('settings.remote.method_basic') },
+            { value: 'bearer', label: t('settings.remote.method_bearer') },
+          ]}
+          onchange={(v) => chooseWebdavAuth(v)}
+        />
+      </div>
+      {#if authMethod === 'basic'}
+        <TextRow
+          id="remote_username"
+          value={r.username}
+          placeholder={t('settings.remote.username_placeholder')}
+          onsave={(v) => save(patch(v.trim() ? { username: v, token: null } : { username: v }))}
+        />
+        <TextRow
+          id="remote_password"
+          value=""
+          type="password"
+          placeholder={r.has_password
+            ? t('settings.remote.password_placeholder')
+            : t('settings.remote.password_new_placeholder')}
+          clear
+          onsave={(v) => save(patch({ password: v }))}
+        />
       {:else}
-        {t('settings.remote.auth_none')}
+        <TextRow
+          id="remote_token"
+          value=""
+          type="password"
+          placeholder={r.has_token
+            ? t('settings.remote.token_placeholder')
+            : t('settings.remote.token_new_placeholder')}
+          clear
+          onsave={(v) =>
+            save(
+              patch({
+                ...(hasBasic ? { username: '', password: null } : {}),
+                token: v,
+              }),
+            )}
+        />
       {/if}
-    </p>
+    {:else}
+      <TextRow
+        id="remote_token"
+        value=""
+        type="password"
+        placeholder={r.has_token
+          ? t('settings.remote.token_placeholder')
+          : t('settings.remote.token_new_placeholder')}
+        clear
+        onsave={(v) => save(patch({ token: v }))}
+      />
+    {/if}
+    {#if modeHasAuth}
+      <div class="signin">
+        <Button variant="soft" onclick={removeSignIn}>{t('settings.remote.remove_sign_in')}</Button>
+      </div>
+    {/if}
+  {:else}
+    <div class="signin">
+      <Button variant="soft" onclick={() => (authOpen = true)}>
+        {t('settings.remote.sign_in')}
+      </Button>
+    </div>
+  {/if}
+{/if}
+{#if configured || r.url.trim()}
+  <Row id="remote_status" stack>
+    <div class="remote-status">
+      <p class="summary" data-configured={configured}>
+        {configured
+          ? t('settings.remote.configured_summary', {
+              url: shownUrl,
+              mode: t(`settings.remote.mode_${shownMode}` as Key),
+            })
+          : t('settings.remote.not_configured')}
+      </p>
+      {#if caps?.error}
+        <div class="badges"><span class="badge bad">{caps.error}</span></div>
+      {/if}
+      {#if job?.running}
+        <p class="job" role="status">
+          {t('settings.remote.running', { done: job.songs_done, total: job.songs_total })}
+        </p>
+      {/if}
+      {#if failure}
+        <p class="failure" role="alert">{failure}</p>
+      {/if}
+      {#if report}
+        <div class="report">
+          <b>{t('settings.remote.last_report', { kind: kindLabel(report.kind) })}</b>
+          <ul class="counts">
+            <li>{t('settings.remote.count_downloaded', { n: report.counts.downloaded })}</li>
+            <li>{t('settings.remote.count_uploaded', { n: report.counts.uploaded })}</li>
+            <li>{t('settings.remote.count_skipped', { n: report.counts.skipped })}</li>
+            <li>{t('settings.remote.count_conflicts', { n: report.counts.conflicts })}</li>
+            <li>{t('settings.remote.count_errors', { n: report.counts.errors })}</li>
+          </ul>
+          {#if report.conflicts.length}
+            <div class="issues">
+              <b>{t('settings.remote.conflicts')}</b>
+              <ul>
+                {#each report.conflicts as c (c.song_id + '/' + c.file)}
+                  <li class="conflict">
+                    <span>{conflictLine(c)}</span>
+                    <span class="conflict-actions">
+                      <Button
+                        variant="soft"
+                        disabled={!!busy || !!job?.running || !write}
+                        onclick={() => resolve(c, 'local')}
+                      >
+                        {t('settings.remote.keep_local')}
+                      </Button>
+                      <Button
+                        variant="soft"
+                        disabled={!!busy || !!job?.running}
+                        onclick={() => resolve(c, 'remote')}
+                      >
+                        {t('settings.remote.keep_remote')}
+                      </Button>
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+          {#if report.errors.length}
+            <div class="issues bad">
+              <b>{t('settings.remote.errors')}</b>
+              <ul>
+                {#each report.errors as e, i (e.song_id + '/' + (e.file ?? '') + '/' + i)}
+                  <li>{errorLine(e)}</li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+          {#if report.songs.length}
+            <details>
+              <summary>{t('settings.remote.songs_detail', { n: report.songs.length })}</summary>
+              <ul class="songs">
+                {#each report.songs as song (song.song_id)}
+                  <li>
+                    <b>{song.song_id}</b>
+                    {#if song.downloaded.length}
+                      <span class="dl">
+                        {t('settings.remote.song_downloaded', {
+                          files: song.downloaded.join(', '),
+                        })}
+                      </span>
+                    {/if}
+                    {#if song.uploaded.length}
+                      <span class="ul">
+                        {t('settings.remote.song_uploaded', { files: song.uploaded.join(', ') })}
+                      </span>
+                    {/if}
+                    {#if song.conflicts.length}
+                      <span class="cf">
+                        {t('settings.remote.song_conflicts', { files: song.conflicts.join(', ') })}
+                      </span>
+                    {/if}
+                    {#if song.errors.length}
+                      <span class="er">
+                        {t('settings.remote.song_errors', { files: song.errors.join('; ') })}
+                      </span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            </details>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  </Row>
+
+  <Row id="remote_actions" stack>
+    <div class="actions">
+      <Button
+        busy={busy === 'probe'}
+        disabled={!!busy || !!job?.running}
+        onclick={() => run('probe')}
+      >
+        {t('settings.remote.probe')}
+      </Button>
+      <Button
+        busy={busy === 'prefetch'}
+        disabled={!!busy || !!job?.running}
+        onclick={() => run('prefetch')}
+      >
+        {t('settings.remote.prefetch')}
+      </Button>
+      {#if shownMode === 'webdav'}
+        <Button
+          variant="primary"
+          busy={busy === 'sync'}
+          disabled={!!busy || !!job?.running || !write}
+          onclick={() => run('sync')}
+        >
+          {t('settings.remote.sync')}
+        </Button>
+        <Button
+          busy={busy === 'upload'}
+          disabled={!!busy || !!job?.running || !write}
+          onclick={() => run('upload')}
+        >
+          {t('settings.remote.upload')}
+        </Button>
+      {/if}
+      {#if job?.running}
+        <Button variant="soft" disabled={job.cancel_requested} onclick={cancel}>
+          {t('settings.remote.cancel')}
+        </Button>
+      {/if}
+    </div>
     {#if probe === 'ok'}
       <p class="probe ok" role="status">{t('settings.remote.probe_ok')}</p>
     {:else if probe === 'fail'}
       <p class="probe bad" role="alert">{t('settings.remote.probe_fail')}</p>
     {/if}
-    {#if caps?.error}
-      <div class="badges"><span class="badge bad">{caps.error}</span></div>
-    {/if}
-    {#if job?.running}
-      <p class="job" role="status">
-        {t('settings.remote.running', { done: job.songs_done, total: job.songs_total })}
-      </p>
-    {/if}
-    {#if failure}
-      <p class="failure" role="alert">{failure}</p>
-    {/if}
-    {#if report}
-      <div class="report">
-        <b>{t('settings.remote.last_report', { kind: kindLabel(report.kind) })}</b>
-        <ul class="counts">
-          <li>{t('settings.remote.count_downloaded', { n: report.counts.downloaded })}</li>
-          <li>{t('settings.remote.count_uploaded', { n: report.counts.uploaded })}</li>
-          <li>{t('settings.remote.count_skipped', { n: report.counts.skipped })}</li>
-          <li>{t('settings.remote.count_conflicts', { n: report.counts.conflicts })}</li>
-          <li>{t('settings.remote.count_errors', { n: report.counts.errors })}</li>
-        </ul>
-        {#if report.conflicts.length}
-          <div class="issues">
-            <b>{t('settings.remote.conflicts')}</b>
-            <ul>
-              {#each report.conflicts as c (c.song_id + '/' + c.file)}
-                <li class="conflict">
-                  <span>{conflictLine(c)}</span>
-                  <span class="conflict-actions">
-                    <Button
-                      variant="soft"
-                      disabled={!!busy || !!job?.running || !write}
-                      onclick={() => resolve(c, 'local')}
-                    >
-                      {t('settings.remote.keep_local')}
-                    </Button>
-                    <Button
-                      variant="soft"
-                      disabled={!!busy || !!job?.running}
-                      onclick={() => resolve(c, 'remote')}
-                    >
-                      {t('settings.remote.keep_remote')}
-                    </Button>
-                  </span>
-                </li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
-        {#if report.errors.length}
-          <div class="issues bad">
-            <b>{t('settings.remote.errors')}</b>
-            <ul>
-              {#each report.errors as e, i (e.song_id + '/' + (e.file ?? '') + '/' + i)}
-                <li>{errorLine(e)}</li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
-        {#if report.songs.length}
-          <details>
-            <summary>{t('settings.remote.songs_detail', { n: report.songs.length })}</summary>
-            <ul class="songs">
-              {#each report.songs as song (song.song_id)}
-                <li>
-                  <b>{song.song_id}</b>
-                  {#if song.downloaded.length}
-                    <span class="dl">
-                      {t('settings.remote.song_downloaded', { files: song.downloaded.join(', ') })}
-                    </span>
-                  {/if}
-                  {#if song.uploaded.length}
-                    <span class="ul">
-                      {t('settings.remote.song_uploaded', { files: song.uploaded.join(', ') })}
-                    </span>
-                  {/if}
-                  {#if song.conflicts.length}
-                    <span class="cf">
-                      {t('settings.remote.song_conflicts', { files: song.conflicts.join(', ') })}
-                    </span>
-                  {/if}
-                  {#if song.errors.length}
-                    <span class="er">
-                      {t('settings.remote.song_errors', { files: song.errors.join('; ') })}
-                    </span>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          </details>
-        {/if}
-      </div>
-    {/if}
-  </div>
-</Row>
-
-<Row id="remote_actions" stack>
-  <div class="actions">
-    <Button
-      busy={busy === 'probe'}
-      disabled={!!busy || !!job?.running}
-      onclick={() => run('probe')}
-    >
-      {t('settings.remote.probe')}
-    </Button>
-    <Button
-      busy={busy === 'prefetch'}
-      disabled={!!busy || !!job?.running}
-      onclick={() => run('prefetch')}
-    >
-      {t('settings.remote.prefetch')}
-    </Button>
-    <Button
-      variant="primary"
-      busy={busy === 'sync'}
-      disabled={!!busy || !!job?.running || !write}
-      onclick={() => run('sync')}
-    >
-      {t('settings.remote.sync')}
-    </Button>
-    <Button
-      busy={busy === 'upload'}
-      disabled={!!busy || !!job?.running || !write}
-      onclick={() => run('upload')}
-    >
-      {t('settings.remote.upload')}
-    </Button>
-    {#if job?.running}
-      <Button variant="soft" disabled={job.cancel_requested} onclick={cancel}>
-        {t('settings.remote.cancel')}
-      </Button>
-    {/if}
-  </div>
-</Row>
+  </Row>
+{/if}
 
 <style>
   .remote-status {
@@ -394,7 +446,6 @@
   .summary {
     font-weight: 700;
   }
-  .auth-summary,
   .counts,
   .issues li,
   .songs li {
@@ -481,5 +532,9 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
+  }
+  .signin,
+  .auth-method {
+    margin-top: 8px;
   }
 </style>
