@@ -12,6 +12,7 @@ use crate::{
     state::{App, Wish},
     util::{clean_text, new_id, now_ms, random_below},
 };
+use futures_util::StreamExt;
 use kara_core::*;
 use rusqlite::params;
 pub use state::Voices;
@@ -26,6 +27,13 @@ use tokio::sync::Notify;
 const MAX_ROOMS: usize = 200;
 const EMPTY_ROOM_MS: f64 = 600_000.0;
 const CODE_DIGITS: usize = 6;
+/// How long one room action waits in total for missing remote charts before going on with what is
+/// local.
+const OUTLINE_FETCH_WAIT: Duration = Duration::from_millis(800);
+/// How many charts are fetched at once.
+const OUTLINE_FETCH_CONCURRENCY: usize = 4;
+/// A chart that failed to load is not tried again by every room action immediately.
+const OUTLINE_FETCH_FORGET_MS: f64 = 30_000.0;
 
 pub struct RoomCell {
     pub id: Id,
@@ -378,6 +386,57 @@ impl App {
         }
     }
     pub async fn outlines(&self, songs: Vec<Song>) -> HashMap<Id, Outline> {
+        if !songs.is_empty() && self.media_cache.enabled() {
+            let now = now_ms();
+            let waiting: Vec<Song> = {
+                let mut failed = self.outline_failures.lock().unwrap_or_else(|e| e.into_inner());
+                failed.retain(|_, at| now - *at < OUTLINE_FETCH_FORGET_MS);
+                songs.iter().filter(|s| !failed.contains_key(&s.id)).cloned().collect()
+            };
+            if !waiting.is_empty() {
+                let lib = self.library();
+                let cache = &self.media_cache;
+                // One deadline for the whole batch, so many songs cannot multiply the wait.
+                let deadline = tokio::time::Instant::now() + OUTLINE_FETCH_WAIT;
+                let results: Vec<(Id, Option<bool>)> =
+                    futures_util::stream::iter(waiting.into_iter().map(|s| {
+                        let lib = lib.clone();
+                        let id = s.id;
+                        async move {
+                            // A song still waiting for a slot when the deadline passes was not
+                            // requested; do not remember it as failed.
+                            if tokio::time::Instant::now() >= deadline {
+                                return (id, None);
+                            }
+                            // A missing chart (404) is a failure too, so it is not requested again
+                            // by every following room action.
+                            let r = tokio::time::timeout_at(
+                                deadline,
+                                cache.ensure(&lib, &id, "chart.json"),
+                            )
+                            .await;
+                            let ok = matches!(r, Ok(Ok(_)));
+                            (id, Some(ok))
+                        }
+                    }))
+                    .buffer_unordered(OUTLINE_FETCH_CONCURRENCY)
+                    .collect()
+                    .await;
+                let mut failed = self.outline_failures.lock().unwrap_or_else(|e| e.into_inner());
+                let at = now_ms();
+                for (id, outcome) in results {
+                    match outcome {
+                        Some(true) => {
+                            failed.remove(&id);
+                        }
+                        Some(false) => {
+                            failed.insert(id, at);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
         let lib = self.library();
         tokio::task::spawn_blocking(move || {
             songs

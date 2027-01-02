@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - { arch: amd64, os: ubuntu-24.04 }
-          - { arch: arm64, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -49,4 +48,4 @@ jobs:
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       - run: |
           v="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"
+          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" "$IMAGE:$v-amd64"

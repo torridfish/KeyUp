@@ -34,4 +34,6 @@ pub use error::{PipelineError, Result};
 pub use jobs::LyricsChoice;
 pub use lang::{LangBy, SongLanguage};
 pub use library::{Library, Problem, ProblemKind, StorageStats, new_id, validate_chart};
-pub use pipeline::{OnAir, Pipeline, PipelineConfig, PipelineEvent, UploadResolver, uploads_in};
+pub use pipeline::{
+    BeforeWork, OnAir, Pipeline, PipelineConfig, PipelineEvent, UploadResolver, uploads_in,
+};

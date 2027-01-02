@@ -113,6 +113,8 @@ pub struct Importer {
     settings: RwLock<AppSettings>,
     pipeline: RwLock<Arc<Pipeline>>,
     on_air: RwLock<Option<kara_pipeline::OnAir>>,
+    /// The server sets this once it exists; jobs of every pipeline wait for it.
+    before_work: tokio::sync::watch::Sender<Option<kara_pipeline::BeforeWork>>,
     /// Only one switch of the library or model folder at a time.
     switching: tokio::sync::Mutex<()>,
     events: broadcast::Sender<ImportEvent>,
@@ -120,12 +122,13 @@ pub struct Importer {
 impl Importer {
     pub async fn open(cfg: &ServerConfig, s: &AppSettings) -> Res<Arc<Self>> {
         let data = &cfg.data_dir;
+        let before_work = tokio::sync::watch::channel(None).0;
         let cache = MediaCache::open(data.join("cache"))?;
         // Cleanup is only safe when nothing is importing, so it runs before the pipeline starts.
         prune(&cache).await;
         let places = Places::of(cfg);
         let Stack { media, models, engine, pipeline, tools, .. } =
-            Stack::open_at(paths(&places), s).await?;
+            Stack::open_at_with(paths(&places), s, Some(waits_for(&before_work))).await?;
         let events = broadcast::channel(1024).0;
         forward(&pipeline, &events);
         let core = Core::new(places, models, engine, &tools);
@@ -143,6 +146,7 @@ impl Importer {
             testing: Default::default(),
             settings: RwLock::new(s.clone()),
             on_air: RwLock::new(None),
+            before_work,
             pipeline: RwLock::new(pipeline),
             switching: Default::default(),
             events,
@@ -168,6 +172,7 @@ impl Importer {
             import: s.import_plan(),
             parallel: s.models.parallel_jobs,
             uploads: uploads_in(data.join("uploads")),
+            before_work: Some(waits_for(&self.before_work)),
         };
         let p = Pipeline::open(
             cfg,
@@ -305,6 +310,22 @@ impl Drop for Undo {
         }
     }
 }
+
+fn waits_for(
+    hook: &tokio::sync::watch::Sender<Option<kara_pipeline::BeforeWork>>,
+) -> kara_pipeline::BeforeWork {
+    let rx = hook.subscribe();
+    Arc::new(move |id, stages| {
+        let mut rx = rx.clone();
+        Box::pin(async move {
+            let f = rx.wait_for(Option::is_some).await.ok().and_then(|f| f.clone());
+            match f {
+                Some(f) => f(id, stages).await,
+                None => Ok(Box::new(()) as Box<dyn std::any::Any + Send>),
+            }
+        })
+    })
+}
 async fn prune(cache: &MediaCache) {
     let c = cache.clone();
     if let Ok(n) = tokio::task::spawn_blocking(move || c.prune(CACHE_MAX)).await
@@ -394,6 +415,9 @@ impl ImportService for Importer {
     }
     async fn undo_fix(&self, song: &str, discard_edits: bool) -> SvcResult<FixResult> {
         Ok(self.now().undo_fix(song, discard_edits).await?)
+    }
+    fn before_work(&self, f: kara_pipeline::BeforeWork) {
+        self.before_work.send_replace(Some(f));
     }
     fn watch_songs(&self, f: kara_pipeline::OnAir) {
         self.now().watch_songs(f.clone());
@@ -651,7 +675,11 @@ impl LazyArchives {
         if let Some(i) = &*g {
             return Ok(i.clone());
         }
-        Ok(g.insert(Importer::open(&self.cfg, &self.settings).await?).clone())
+        let i = Importer::open(&self.cfg, &self.settings).await?;
+        i.before_work(Arc::new(|_, _| {
+            Box::pin(async { Ok(Box::new(()) as Box<dyn std::any::Any + Send>) })
+        }));
+        Ok(g.insert(i).clone())
     }
     /// Simulated imports change files directly, which the library cache does not know about.
     async fn fresh(&self) -> SvcResult<Arc<Importer>> {

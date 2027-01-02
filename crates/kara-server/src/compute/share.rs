@@ -31,6 +31,11 @@ const MAX_WRONG: u32 = 5;
 pub const JOB_KEEP_MS: f64 = 86_400_000.0;
 /// Number of jobs one computer can have queued at the same time.
 const MAX_ACTIVE: usize = 300;
+/// How long a prepared archive is kept so a disconnected download can resume.
+const EXPORT_KEEP: Duration = Duration::from_secs(6 * 3600);
+/// At most this many prepared archives are kept in memory. Their songs are not held between
+/// downloads, so a peer copying a large library cannot pin more media than the cache allows.
+const MAX_EXPORTS: usize = 8;
 const META: &str = "compute_share";
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -60,6 +65,14 @@ struct Ready {
     stamp: Option<std::time::SystemTime>,
     etag: String,
     used: Instant,
+    /// Media files referenced by the cached archive, with the size and modification time they had
+    /// when it was prepared. The archive streams from these files directly, so a missing or
+    /// refetched (changed signature) file makes it stale and it has to be prepared again.
+    required: Vec<(String, FileSig)>,
+}
+type FileSig = (u64, Option<std::time::SystemTime>);
+fn file_sig(path: &std::path::Path) -> Option<FileSig> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 type Modified = [Option<std::time::SystemTime>; 2];
 #[derive(Default)]
@@ -70,6 +83,13 @@ pub struct Share {
     revs: Mutex<HashMap<Id, (Modified, String)>>,
     /// Jobs are registered one at a time, so that the same key is not submitted twice.
     pub submitting: tokio::sync::Mutex<()>,
+}
+impl Share {
+    /// Forget prepared archives that have not been used for a while, releasing nothing but memory:
+    /// no song media is held by a cached archive.
+    pub fn prune(&self) {
+        lock(&self.exports).retain(|_, r| r.used.elapsed() < EXPORT_KEEP);
+    }
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -484,46 +504,76 @@ pub async fn may_download(app: &App, me: &Client, song: &str) -> ApiResult<()> {
     if ok { Ok(()) } else { Err(AppError::not_found("song")) }
 }
 /// Prepares the `.kara` of a song. The same copy is reused, so that a disconnected download can
-/// resume midway.
+/// resume midway. The song's media is not held between requests; the caller holds it while the
+/// response is streamed, and the cached archive is rebuilt if its files have been evicted since.
 pub async fn archive(app: &App, song: &str) -> ApiResult<(Download, String)> {
-    let file = library::dir(&app.library(), song)?.join("song.json");
+    let dir = library::dir(&app.library(), song)?;
+    let file = dir.join("song.json");
     let stamp = || std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let hit = |g: &mut HashMap<Id, Ready>| {
-        g.get_mut(song).filter(|r| r.stamp == stamp()).map(|r| {
-            r.used = Instant::now();
-            (r.file.clone(), r.etag.clone())
-        })
+    let hit = |app: &App, stamp: Option<std::time::SystemTime>| {
+        let mut g = lock(&app.share.exports);
+        let stale = g.get(song).is_some_and(|r| {
+            r.used.elapsed() >= EXPORT_KEEP
+                || r.stamp != stamp
+                || r.required.iter().any(|(n, sig)| file_sig(&dir.join(n)).as_ref() != Some(sig))
+        });
+        if stale {
+            g.remove(song);
+            return None;
+        }
+        let r = g.get_mut(song)?;
+        r.used = Instant::now();
+        Some((r.file.clone(), r.etag.clone()))
     };
-    if let Some(x) = hit(&mut lock(&app.share.exports)) {
+    let now = stamp();
+    if let Some(x) = hit(app, now) {
         return Ok(x);
     }
     let _one = app.exporting.acquire().await.map_err(AppError::internal)?;
-    if let Some(x) = hit(&mut lock(&app.share.exports)) {
+    let now = stamp();
+    if let Some(x) = hit(app, now) {
         return Ok(x);
     }
-    let at = stamp();
-    let d = app
-        .services
-        .archives
-        .export(
-            ExportOptions {
-                song_ids: vec![song.into()],
-                playlist_id: None,
-                video: true,
-                original: true,
-            },
-            None,
-        )
-        .await?;
+    let at = now;
+    let i = song.to_string();
+    let meta = app.db.read(move |c| library::get(c, &i)).await?;
+    let opts = ExportOptions {
+        song_ids: vec![song.into()],
+        playlist_id: None,
+        video: true,
+        original: true,
+    };
+    let names: Vec<String> = meta
+        .as_ref()
+        .map(|s| kara_pipeline::archive::export_asset_names(s, &opts))
+        .unwrap_or_default();
+    let (d, holds) = crate::api::archives::export_held(
+        &app.db,
+        &app.media_cache,
+        &app.library(),
+        &*app.services.archives,
+        opts,
+        None,
+    )
+    .await?;
+    drop(holds);
     if let Some((_, e)) = d.skipped.first() {
         return Err(AppError(e.clone()));
     }
+    // Capture the signature of each required file after fetching, so a later eviction and fetch
+    // (which changes its modification time) invalidates the cached archive.
+    let required: Vec<(String, FileSig)> =
+        names.into_iter().filter_map(|n| file_sig(&dir.join(&n)).map(|sig| (n, sig))).collect();
     let etag = format!("\"{}\"", hex(&random_bytes::<12>()));
     let mut g = lock(&app.share.exports);
-    g.retain(|_, r| r.used.elapsed() < Duration::from_secs(6 * 3600));
+    g.retain(|_, r| r.used.elapsed() < EXPORT_KEEP);
+    while g.len() >= MAX_EXPORTS {
+        let Some(k) = g.iter().min_by_key(|x| x.1.used).map(|x| x.0.clone()) else { break };
+        g.remove(&k);
+    }
     g.insert(
         song.into(),
-        Ready { file: d.clone(), stamp: at, etag: etag.clone(), used: Instant::now() },
+        Ready { file: d.clone(), stamp: at, etag: etag.clone(), used: Instant::now(), required },
     );
     Ok((d, etag))
 }

@@ -1,5 +1,5 @@
 use crate::services::Services;
-use kara_core::Scenario;
+use kara_core::{RemoteStorageSettings, Scenario};
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -41,6 +41,124 @@ impl Range {
     }
 }
 
+/// One remote storage: a base URL, its mode and optional credentials.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct MediaSourceConfig {
+    pub url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    /// HTTP (read-only) or WebDAV. Environment catalogs without a mode keep the old HTTP
+    /// behaviour.
+    #[serde(default)]
+    pub mode: kara_core::RemoteStorageMode,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+impl MediaSourceConfig {
+    pub fn http(url: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            url: url.into(),
+            token,
+            mode: kara_core::RemoteStorageMode::Http,
+            username: None,
+            password: None,
+        }
+    }
+}
+/// Optional per-song overrides selecting a storage source for metadata or media.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct SongStorageConfig {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub metadata_source: Option<String>,
+    #[serde(default)]
+    pub media_source: Option<String>,
+}
+/// A local JSON catalog describing several generic HTTP storage sources.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct StorageCatalog {
+    #[serde(default)]
+    pub default_source: Option<String>,
+    #[serde(default)]
+    pub sources: std::collections::HashMap<String, MediaSourceConfig>,
+    #[serde(default)]
+    pub songs: std::collections::HashMap<String, SongStorageConfig>,
+}
+/// Select the source used for global storage operations (probe, status, sync) without choosing
+/// an arbitrary `HashMap` entry. Per-song catalog overrides are considered when they all point at
+/// one source; ambiguous catalogs return `None` instead of guessing.
+pub fn default_source_name(cfg: &MediaCacheConfig) -> Option<&str> {
+    if let Some(name) = cfg.default_source.as_deref()
+        && cfg.sources.contains_key(name)
+    {
+        return Some(name);
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    for song in cfg.songs.values() {
+        for name in
+            [song.source.as_deref(), song.metadata_source.as_deref(), song.media_source.as_deref()]
+                .into_iter()
+                .flatten()
+        {
+            if cfg.sources.contains_key(name) {
+                referenced.insert(name);
+            }
+        }
+    }
+    if referenced.len() == 1 {
+        return referenced.into_iter().next();
+    }
+    if cfg.sources.len() == 1 {
+        return cfg.sources.keys().next().map(String::as_str);
+    }
+    None
+}
+
+/// Options for remote media: metadata stays in the library folder, while large media files are
+/// downloaded on demand and cached locally.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaCacheConfig {
+    /// Named HTTP storage sources. Files are requested as `<url>/<song id>/<name>`.
+    pub sources: std::collections::HashMap<String, MediaSourceConfig>,
+    /// Source used when a song has no override.
+    pub default_source: Option<String>,
+    /// Per-song source overrides.
+    pub songs: std::collections::HashMap<String, SongStorageConfig>,
+    /// Maximum number of songs whose media files may stay in the local cache.
+    pub cache_songs: usize,
+}
+/// Build the media cache configuration from the settings page. When remote storage is disabled or
+/// has no URL, the environment/catalog configuration is used instead.
+pub fn media_cache_config(
+    settings: &RemoteStorageSettings,
+    fallback: Option<MediaCacheConfig>,
+) -> Option<MediaCacheConfig> {
+    let url = settings.url.trim().trim_end_matches('/');
+    if !settings.enabled || url.is_empty() {
+        return fallback;
+    }
+    let token = Some(settings.token.trim().to_owned()).filter(|t| !t.is_empty());
+    let username = Some(settings.username.trim().to_owned()).filter(|u| !u.is_empty());
+    let password = Some(settings.password.trim().to_owned()).filter(|p| !p.is_empty());
+    Some(MediaCacheConfig {
+        sources: std::collections::HashMap::from([(
+            "settings".to_owned(),
+            MediaSourceConfig {
+                url: url.to_owned(),
+                token,
+                mode: settings.mode,
+                username,
+                password: password,
+            },
+        )]),
+        default_source: Some("settings".to_owned()),
+        songs: std::collections::HashMap::new(),
+        cache_songs: settings.cache_songs.max(1) as usize,
+    })
+}
 /// Options for demo data.
 #[derive(Debug, Clone, Default)]
 pub struct DemoOptions {
@@ -65,6 +183,8 @@ pub struct ServerConfig {
     /// Running embedded in the desktop app.
     pub embedded: bool,
     pub demo: Option<DemoOptions>,
+    /// Remote media source + local LRU cache settings.
+    pub media_cache: Option<MediaCacheConfig>,
     /// The frontend is served by the Vite development server instead, e.g. http://localhost:5173.
     pub dev_proxy: Option<String>,
     pub allow_hosts: Vec<String>,
@@ -108,6 +228,7 @@ impl ServerConfig {
             headless: false,
             embedded: false,
             demo: None,
+            media_cache: None,
             dev_proxy: None,
             allow_hosts: vec![],
             allow_origins: vec![],
@@ -139,6 +260,154 @@ impl ServerConfig {
         if let Some(m) = var("KARAOKE_MODELS") {
             c.models_dir = m;
         }
+        let limit = std::env::var("KARAOKE_MEDIA_CACHE_SONGS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(3);
+        if let Some(path) =
+            std::env::var("KARAOKE_STORAGE_CATALOG").ok().filter(|s| !s.trim().is_empty())
+        {
+            match std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StorageCatalog>(&b).ok())
+            {
+                Some(mut cat) => {
+                    let names: Vec<String> = cat.sources.keys().cloned().collect();
+                    for name in names {
+                        let Some(url) = cat
+                            .sources
+                            .get(&name)
+                            .map(|s| s.url.trim().trim_end_matches('/').to_owned())
+                        else {
+                            continue;
+                        };
+                        if crate::remote_storage::valid_url(&url) {
+                            if let Some(source) = cat.sources.get_mut(&name) {
+                                source.url = url;
+                            }
+                        } else {
+                            tracing::error!(
+                                "storage catalog source {name} has an invalid URL; ignoring it"
+                            );
+                            cat.sources.remove(&name);
+                            if cat.default_source.as_deref() == Some(name.as_str()) {
+                                cat.default_source = None;
+                            }
+                        }
+                    }
+                    c.media_cache = Some(MediaCacheConfig {
+                        sources: cat.sources,
+                        default_source: cat.default_source,
+                        songs: cat.songs,
+                        cache_songs: limit,
+                    });
+                }
+                None => tracing::error!("cannot read storage catalog at {path}"),
+            }
+        } else if let Some(source) = std::env::var("KARAOKE_MEDIA_SOURCE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            if !crate::remote_storage::valid_url(&source) {
+                tracing::error!(
+                    "KARAOKE_MEDIA_SOURCE must be an http(s) URL without credentials, query or fragment"
+                );
+                return c;
+            }
+            let token = std::env::var("KARAOKE_MEDIA_TOKEN").ok().filter(|s| !s.is_empty());
+            c.media_cache = Some(MediaCacheConfig {
+                sources: std::collections::HashMap::from([(
+                    "default".to_owned(),
+                    MediaSourceConfig::http(source, token),
+                )]),
+                default_source: Some("default".to_owned()),
+                songs: std::collections::HashMap::new(),
+                cache_songs: limit,
+            });
+        }
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fallback() -> MediaCacheConfig {
+        MediaCacheConfig {
+            sources: std::collections::HashMap::from([(
+                "env".to_owned(),
+                MediaSourceConfig::http("https://env.example", None),
+            )]),
+            default_source: Some("env".to_owned()),
+            songs: std::collections::HashMap::new(),
+            cache_songs: 3,
+        }
+    }
+
+    #[test]
+    fn remote_settings_override_the_env_catalog() {
+        let s = RemoteStorageSettings {
+            enabled: true,
+            url: " https://storage.example/base/ ".into(),
+            token: " secret ".into(),
+            has_token: false,
+            token_dropped: false,
+            cache_songs: 5,
+            ..Default::default()
+        };
+        let cfg = media_cache_config(&s, Some(fallback())).unwrap();
+        assert_eq!(cfg.default_source.as_deref(), Some("settings"));
+        assert_eq!(cfg.cache_songs, 5);
+        let source = cfg.sources.get("settings").unwrap();
+        assert_eq!(source.url, "https://storage.example/base");
+        assert_eq!(source.token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn unset_remote_settings_fall_back_to_the_env_catalog() {
+        let mut s = RemoteStorageSettings::default();
+        assert_eq!(media_cache_config(&s, None), None);
+        assert_eq!(media_cache_config(&s, Some(fallback())).unwrap().cache_songs, 3);
+        s.enabled = true;
+        assert_eq!(media_cache_config(&s, None), None);
+        s.enabled = false;
+        s.url = "https://ignored.example".into();
+        assert!(media_cache_config(&s, Some(fallback())).unwrap().sources.contains_key("env"));
+        s.enabled = true;
+        s.token = "   ".into();
+        let cfg = media_cache_config(&s, Some(fallback())).unwrap();
+        assert_eq!(cfg.sources["settings"].token, None);
+        assert_eq!(cfg.cache_songs, 3);
+        s.cache_songs = 0;
+        assert_eq!(media_cache_config(&s, None).unwrap().cache_songs, 1);
+        s.url = "   ".into();
+        assert_eq!(media_cache_config(&s, None), None);
+    }
+
+    #[test]
+    fn catalog_source_selection_uses_overrides_not_arbitrary_hashmap_order() {
+        let source = |url: &str| MediaSourceConfig::http(url, None);
+        let song =
+            |name: &str| SongStorageConfig { source: Some(name.to_owned()), ..Default::default() };
+        let cfg =
+            |names: &[&str], default: Option<&str>, songs: Vec<(&str, &str)>| MediaCacheConfig {
+                sources: names
+                    .iter()
+                    .map(|n| ((*n).to_owned(), source(&format!("https://{n}.example"))))
+                    .collect(),
+                default_source: default.map(str::to_owned),
+                songs: songs.into_iter().map(|(id, src)| (id.to_owned(), song(src))).collect(),
+                cache_songs: 3,
+            };
+        assert_eq!(default_source_name(&cfg(&["a", "b"], Some("b"), vec![])), Some("b"));
+        assert_eq!(default_source_name(&cfg(&["a", "b"], None, vec![("song-0", "a")])), Some("a"));
+        assert_eq!(
+            default_source_name(&cfg(&["a", "b"], None, vec![("song-0", "a"), ("song-1", "b")])),
+            None
+        );
+        assert_eq!(default_source_name(&cfg(&["only"], None, vec![])), Some("only"));
     }
 }

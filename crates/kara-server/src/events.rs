@@ -363,11 +363,56 @@ pub async fn tidy_preparing(app: &Arc<App>, now: f64) {
     }
 }
 
+struct PendingLoad {
+    stamp: u64,
+    id: Id,
+    full: bool,
+    handle: tokio::task::JoinHandle<()>,
+}
+struct LoadDone {
+    stamp: u64,
+    id: Id,
+    full: bool,
+    result: Result<StageLoad, ApiError>,
+}
+fn cancel_load(pending: &mut Option<PendingLoad>, stamp: &mut u64) {
+    if let Some(p) = pending.take() {
+        p.handle.abort();
+    }
+    *stamp = stamp.wrapping_add(1);
+}
+/// Downloads and reads a song in the background so the audio control loop stays responsive.
+fn start_load(
+    app: &AppState,
+    tx: &tokio::sync::mpsc::UnboundedSender<LoadDone>,
+    pending: &mut Option<PendingLoad>,
+    stamp: &mut u64,
+    item: &QueueItem,
+    full: bool,
+) {
+    if let Some(p) = pending.take() {
+        p.handle.abort();
+    }
+    *stamp = stamp.wrapping_add(1);
+    let g = *stamp;
+    let (a, it, tx) = (app.clone(), item.clone(), tx.clone());
+    let id = item.id.clone();
+    let handle = tokio::spawn(async move {
+        let done_id = it.id.clone();
+        let result = stage_load(&a, &it).await;
+        let _ = tx.send(LoadDone { stamp: g, id: done_id, full, result });
+    });
+    *pending = Some(PendingLoad { stamp: g, id, full, handle });
+}
+
 /// When the host plays with the native engine, the server itself is the stage: keep the engine in
 /// step with the room state, and send engine events back to the room.
 pub async fn native_audio(app: AppState) {
     let room = app.rooms.local().clone();
     let mut rx = app.services.audio.subscribe();
+    let (load_tx, mut load_rx) = tokio::sync::mpsc::unbounded_channel::<LoadDone>();
+    let mut pending: Option<PendingLoad> = None;
+    let mut load_stamp = 0u64;
     let mut loaded: Option<Id> = None;
     // An item that failed to load; try again only when the user presses play.
     let mut failed: Option<Id> = None;
@@ -388,54 +433,56 @@ pub async fn native_audio(app: AppState) {
     }
     loop {
         tokio::select! {
-            _ = app.shutdown.cancelled() => { app.services.audio.close(); return }
+            _ = app.shutdown.cancelled() => { cancel_load(&mut pending, &mut load_stamp); app.services.audio.close(); return }
             _ = tokio::time::sleep_until(begin.unwrap_or_else(tokio::time::Instant::now)), if begin.is_some() => { begin = None; room.poke.notify_one(); }
             _ = room.poke.notified() => {
                 begin = None;
-                if !app.native_active() { if loaded.take().is_some() { app.services.audio.stop(); } sent = None; continue; }
+                if !app.native_active() {
+                    cancel_load(&mut pending, &mut load_stamp);
+                    room.lock().abort_load(now_ms());
+                    if loaded.take().is_some() { app.services.audio.stop(); }
+                    sent = None;
+                    continue;
+                }
                 let (current, mut transport, now_mics, phase) = { let g = room.lock(); (g.room.current.clone(), g.room.transport.clone(), g.room.mics.clone(), g.room.phase) };
                 if now_mics != mics { update_mics(&*app.services.audio, &mics, &now_mics); mics = now_mics; }
                 let Some(item) = current.filter(|_| phase != RoomPhase::Result) else {
+                    cancel_load(&mut pending, &mut load_stamp);
+                    room.lock().abort_load(now_ms());
                     if loaded.take().is_some() { app.services.audio.stop(); }
                     sent = None;
                     continue;
                 };
+                if pending.as_ref().is_some_and(|p| p.id != item.id) {
+                    cancel_load(&mut pending, &mut load_stamp);
+                }
                 // The relay assignment was changed before singing, so the chart has to be reloaded.
                 let divided = item.plan().map(str::to_string);
                 if loaded.as_ref() != Some(&item.id) || (divided != plan && phase == RoomPhase::Ready) {
                     if failed.as_ref() == Some(&item.id) && !transport.playing { continue; }
                     failed = None;
+                    // Before loading a different song, stop the engine and discard the old take
+                    // so the previous song cannot keep playing under the new item's name.
+                    if loaded.as_ref().is_some_and(|id| id != &item.id) {
+                        app.services.audio.stop();
+                    }
                     loaded = Some(item.id.clone());
                     sent = None;
                     take.clear();
                     (slots, plan) = (item.singers.clone(), divided);
                     song = Some(item.song.clone());
-                    let r = match stage_load(&app, &item).await {
-                        Ok(l) => { charted = l.chart.clone(); room.lock().set_sings_at(&item.id, charted.as_ref()); app.services.audio.load(l).await }
-                        Err(e) => Err(e),
-                    };
-                    if let Err(e) = r {
-                        tracing::error!("load {}: {e}", item.song.id);
-                        // The engine still holds the previous song; if not removed, it would play
-                        // under the name of this one.
-                        app.services.audio.stop();
-                        loaded = None;
-                        app.with_room(&room, |r, ctx, _| r.hold_for_load(&item.id, ctx.now));
-                        failed = Some(item.id);
-                        room.lock().broadcast(&ServerMessage::Error { error: e }, false, None);
-                        continue;
-                    }
+                    room.lock().begin_load(&item.id, now_ms());
+                    start_load(&app, &load_tx, &mut pending, &mut load_stamp, &item, true);
+                    continue;
                 }
+                // Wait for a full load before telling the engine anything about this song.
+                if pending.as_ref().is_some_and(|p| p.full) { continue; }
                 if song.as_ref() != Some(&item.song) {
                     song = Some(item.song.clone());
                     // A song that already has pitch is not swapped midway, so the score does not
                     // restart.
                     if phase == RoomPhase::Ready || charted.as_ref().is_none_or(|c| c.notes.is_empty()) {
-                        match stage_load(&app, &item).await {
-                            Ok(l) if l.chart.is_some() && l.chart != charted => { charted = l.chart.clone(); room.lock().set_sings_at(&item.id, charted.as_ref()); app.services.audio.set_chart(l); }
-                            Ok(_) => {}
-                            Err(e) => tracing::warn!("chart of {}: {e}", item.song.id),
-                        }
+                        start_load(&app, &load_tx, &mut pending, &mut load_stamp, &item, false);
                     }
                 }
                 if item.singers != slots { app.services.audio.set_singers(&item.singers, app.settings().difficulty); slots = item.singers.clone(); }
@@ -449,9 +496,66 @@ pub async fn native_audio(app: AppState) {
                 }
                 if sent.as_ref() != Some(&transport) { app.services.audio.set_transport(&transport); sent = Some(transport); }
             }
+            msg = load_rx.recv() => {
+                let Some(msg) = msg else { continue };
+                let current = {
+                    let g = room.lock();
+                    if g.room.phase == RoomPhase::Result { None } else { g.room.current.as_ref().map(|c| c.id.clone()) }
+                };
+                if pending.as_ref().is_none_or(|p| p.stamp != msg.stamp || p.id != msg.id || p.full != msg.full)
+                    || current.as_deref() != Some(msg.id.as_str())
+                {
+                    continue;
+                }
+                pending = None;
+                if msg.full {
+                    let r = match msg.result {
+                        Ok(l) => {
+                            charted = l.chart.clone();
+                            room.lock().set_sings_at(&msg.id, charted.as_ref());
+                            app.services.audio.load(l).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = r {
+                        tracing::error!("load {}: {e}", msg.id);
+                        // The engine still holds the previous song; if not removed, it would play
+                        // under the name of this one.
+                        app.services.audio.stop();
+                        loaded = None;
+                        app.with_room(&room, |r, ctx, _| r.hold_for_load(&msg.id, ctx.now));
+                        failed = Some(msg.id);
+                        room.lock().broadcast(&ServerMessage::Error { error: e }, false, None);
+                    } else {
+                        // Release the loading state; start the held clock from the beginning if
+                        // playback was requested while the download was in progress.
+                        room.lock().finish_load(&msg.id, now_ms());
+                        room.poke.notify_one();
+                    }
+                } else {
+                    match msg.result {
+                        Ok(l) if l.chart.is_some() && l.chart != charted => { charted = l.chart.clone(); room.lock().set_sings_at(&msg.id, charted.as_ref()); app.services.audio.set_chart(l); }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("chart of {}: {e}", msg.id),
+                    }
+                }
+            }
             e = rx.recv() => {
                 let e = match e { Ok(e) => e, Err(RecvError::Lagged(_)) => continue, Err(RecvError::Closed) => return };
                 if !app.native_active() { continue; }
+                // While a full load is pending, events still coming from the previous song must
+                // not move the new song's transport, show its pitch or save results for it.
+                if pending.as_ref().is_some_and(|p| p.full)
+                    && matches!(
+                        e,
+                        AudioEvent::Pitch { .. }
+                            | AudioEvent::Live(_)
+                            | AudioEvent::Position { .. }
+                            | AudioEvent::Ended { .. }
+                    )
+                {
+                    continue;
+                }
                 match e {
                     AudioEvent::Pitch { part, frames } => room.lock().broadcast(&ServerMessage::Pitch { member_id: None, part, frames }, true, None),
                     AudioEvent::Live(score) => room.lock().broadcast(&ServerMessage::Live { member_id: None, score }, true, None),
@@ -497,6 +601,17 @@ pub async fn native_audio(app: AppState) {
 }
 async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiError> {
     let dir = library::dir(&app.library(), &item.song.id).map_err(|e| e.0)?;
+    app.media_cache
+        .ensure_optional(&app.library(), &item.song.id, "chart.json")
+        .await
+        .map_err(|e| e.0)?;
+    // The original vocal pitch only affects the expression score; do not let a stalled source
+    // delay playback, since the result is only an optional extra.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        app.media_cache.ensure(&app.library(), &item.song.id, "f0.json"),
+    )
+    .await;
     let d = dir.clone();
     // The original vocal pitch only affects the expression score; skip it if unreadable.
     let (chart, f0) = tokio::task::spawn_blocking(move || {
@@ -512,6 +627,8 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         relay_chart(c, p);
     }
     let s = app.settings();
+    app.media_cache.ensure_slots(&app.library(), &item.song).await.map_err(|e| e.0)?;
+    let media_hold = std::sync::Arc::new(app.media_cache.hold(&item.song.id));
     Ok(StageLoad {
         item_id: item.id.clone(),
         song: item.song.clone(),
@@ -522,6 +639,7 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         difficulty: s.difficulty,
         f0,
         scoring: s.features.scoring && item.scoring && item.song.mode == ImportMode::Full,
+        media_hold: Some(media_hold),
     })
 }
 /// Do not reopen the device when only effects or volume differ, so that sound is not interrupted

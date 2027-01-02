@@ -16,6 +16,7 @@ pub mod events;
 pub mod files;
 pub mod images;
 pub mod library;
+pub mod media_cache;
 pub mod model_folder;
 pub mod music_servers;
 pub mod net;
@@ -24,6 +25,7 @@ pub mod phone_mics;
 pub mod playlists;
 pub mod profiles;
 pub mod recording;
+pub mod remote_storage;
 pub mod rooms;
 pub mod search;
 pub mod security;
@@ -31,6 +33,7 @@ pub mod services;
 pub mod settings;
 pub mod skins;
 pub mod state;
+pub mod storage_sync;
 pub mod tls;
 pub mod tunnel;
 pub mod util;
@@ -199,7 +202,17 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         },
         (None, None) => adapters::connect(&cfg, &settings).await,
     };
-    let remote = compute::remote::Remote::new(&services, db.clone(), &cfg.data_dir, &settings);
+    let media_cache = crate::media_cache::MediaCache::new(crate::config::media_cache_config(
+        &settings.remote_storage,
+        cfg.media_cache.clone(),
+    ));
+    let remote = compute::remote::Remote::new(
+        &services,
+        db.clone(),
+        &cfg.data_dir,
+        &settings,
+        media_cache.clone(),
+    );
     services.imports = remote.clone();
     remote.start().await;
     let rooms = rooms::Rooms::restore(&db, &settings)?;
@@ -208,7 +221,26 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         voices.set(&id, Some(fx));
     }
     voices.set_limits(db.write_sync(profiles::queue_limits)?);
-    let app: AppState = Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote));
+    let app: AppState =
+        Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote, media_cache));
+    // Clean leftover partial downloads before resumed jobs (which may download metadata) start.
+    app.media_cache.cleanup_parts(&app.library()).await;
+    let a = Arc::downgrade(&app);
+    app.services.imports.before_work(Arc::new(move |id, stages| {
+        let a = a.clone();
+        Box::pin(async move {
+            let Some(a) = a.upgrade() else {
+                return Ok(Box::new(()) as Box<dyn std::any::Any + Send>);
+            };
+            // Drafts (new lyrics being prepared) use the recordings of their song.
+            let song_id = id.strip_suffix("~fix").unwrap_or(&id).to_string();
+            let lib = a.library();
+            let holds = ensure_work_media(&a.media_cache, &lib, &song_id, &stages)
+                .await
+                .map_err(|e| e.0)?;
+            Ok(Box::new(holds) as Box<dyn std::any::Any + Send>)
+        })
+    }));
     let a = Arc::downgrade(&app);
     app.services.imports.watch_songs(Arc::new(move |s| {
         a.upgrade().is_some_and(|a| a.rooms.all().iter().any(|r| r.lock().sings(s)))
@@ -249,6 +281,115 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     Ok(ServerHandle { app })
 }
 
+/// Fetches the metadata and media files needed by `stages` for an existing song, and keeps the
+/// song held until the returned guards are dropped.
+async fn ensure_work_media(
+    cache: &crate::media_cache::MediaCache,
+    lib: &std::path::Path,
+    song_id: &str,
+    stages: &[kara_core::Stage],
+) -> crate::error::ApiResult<Vec<crate::media_cache::MediaCacheHold>> {
+    let holds = vec![cache.hold(song_id)];
+    for f in ["chart.json", "f0.json"] {
+        cache.ensure_optional(lib, song_id, f).await?;
+    }
+    let dir = library::dir(lib, song_id)?;
+    let read_dir = dir.clone();
+    let song = tokio::task::spawn_blocking(move || {
+        library::read_json::<kara_core::Song>(&read_dir.join("song.json"))
+    })
+    .await
+    .map_err(crate::error::AppError::internal)??;
+    if let Some(song) = song {
+        let (required, optional) = work_assets(&song, stages);
+        // Stems that the pending stages will regenerate are not fetched at all. Fetching an old
+        // copy would only waste bandwidth and could fail the job before the new separation runs.
+        for name in optional {
+            cache.ensure_optional(lib, song_id, &name).await?;
+        }
+        for name in required {
+            cache.ensure(lib, song_id, &name).await.map_err(|e| {
+                let mut err = e.0;
+                err.message = format!("cannot load {name} needed by this job: {}", err.message);
+                crate::error::AppError(err)
+            })?;
+        }
+    }
+    Ok(holds)
+}
+
+/// Media files that the given stages need from a song package: the ones that must be local, and
+/// the ones that may be fetched when present but are not required.
+fn work_assets(song: &kara_core::Song, stages: &[kara_core::Stage]) -> (Vec<String>, Vec<String>) {
+    let (required, optional) = work_asset_requirements(stages);
+    let names = |kinds: &[kara_core::StemKind]| {
+        let mut names: Vec<String> = vec![];
+        for k in kinds {
+            if let Some(a) = song.stems.get(k.key())
+                && !names.contains(&a.path)
+            {
+                names.push(a.path.clone());
+            }
+        }
+        names
+    };
+    let required = names(&required);
+    let optional: Vec<String> =
+        names(&optional).into_iter().filter(|n| !required.contains(n)).collect();
+    (required, optional)
+}
+
+/// Stem kinds that must be local for the pending `stages`, and those that may be absent without
+/// failing the job. A stage with optional inputs can list them here; when `Separate` runs again,
+/// every stem it produces will be made from the original, so none of them are fetched at all.
+fn work_asset_requirements(
+    stages: &[kara_core::Stage],
+) -> (Vec<kara_core::StemKind>, Vec<kara_core::StemKind>) {
+    let all = work_asset_kinds(stages);
+    if stages.contains(&kara_core::Stage::Separate) {
+        (vec![kara_core::StemKind::Original], vec![])
+    } else {
+        (all, vec![])
+    }
+}
+
+fn work_asset_kinds(stages: &[kara_core::Stage]) -> Vec<kara_core::StemKind> {
+    use kara_core::{Stage, StemKind};
+    let mut kinds: Vec<StemKind> = vec![];
+    let mut add = |k: StemKind| {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    };
+    for stage in stages {
+        match stage {
+            Stage::Fetch | Stage::Lyrics => {}
+            Stage::Separate => add(StemKind::Original),
+            Stage::Transcribe | Stage::Verify => {
+                add(StemKind::Lead);
+                add(StemKind::Vocals);
+            }
+            Stage::Align | Stage::Melody => {
+                for k in [
+                    StemKind::Lead,
+                    StemKind::Vocals,
+                    StemKind::Backing,
+                    StemKind::Male,
+                    StemKind::Female,
+                    StemKind::Original,
+                ] {
+                    add(k);
+                }
+            }
+            Stage::Package => {
+                add(StemKind::Original);
+                add(StemKind::Instrumental);
+            }
+        }
+    }
+    kinds
+}
+
 /// Rebuild the index at startup, then clear expired sign-ins and uploaded files every hour.
 async fn maintenance(app: AppState) {
     let _ = tokio::task::spawn_blocking(search::warm_up).await;
@@ -265,6 +406,8 @@ async fn maintenance(app: AppState) {
     let mut every = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! { _ = app.shutdown.cancelled() => return, _ = every.tick() => {} }
+        app.media_cache.enforce_limit(&app.library()).await;
+        app.share.prune();
         if let Err(e) = app.db.write(profiles::purge).await {
             tracing::warn!("purge: {e}");
         }
@@ -324,5 +467,138 @@ async fn maintenance(app: AppState) {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kara_core::{Stage, StemKind};
+
+    #[test]
+    fn reprocessing_fetches_the_inputs_of_the_requested_stages() {
+        assert_eq!(work_asset_kinds(&[Stage::Separate]), [StemKind::Original]);
+        assert_eq!(work_asset_kinds(&[Stage::Transcribe]), [StemKind::Lead, StemKind::Vocals]);
+        assert_eq!(
+            work_asset_kinds(&[Stage::Package]),
+            [StemKind::Original, StemKind::Instrumental]
+        );
+        assert_eq!(
+            work_asset_kinds(&[Stage::Align]),
+            [
+                StemKind::Lead,
+                StemKind::Vocals,
+                StemKind::Backing,
+                StemKind::Male,
+                StemKind::Female,
+                StemKind::Original
+            ]
+        );
+        // With dependents, the inputs of every requested stage are fetched once.
+        assert_eq!(
+            work_asset_kinds(&[Stage::Lyrics, Stage::Verify, Stage::Align, Stage::Package]),
+            [
+                StemKind::Lead,
+                StemKind::Vocals,
+                StemKind::Backing,
+                StemKind::Male,
+                StemKind::Female,
+                StemKind::Original,
+                StemKind::Instrumental
+            ]
+        );
+        assert!(work_asset_kinds(&[Stage::Fetch, Stage::Lyrics]).is_empty());
+    }
+
+    #[test]
+    fn reprocessing_with_separation_requires_only_the_original() {
+        let (required, optional) = work_asset_requirements(&[Stage::Separate, Stage::Align]);
+        assert_eq!(required, [StemKind::Original]);
+        assert!(optional.is_empty(), "stems regenerated by Separate are not fetched: {optional:?}");
+        // Without a new separation every input stays required, as before.
+        let (required, optional) = work_asset_requirements(&[Stage::Align]);
+        assert!(optional.is_empty());
+        assert!(required.contains(&StemKind::Lead) && required.contains(&StemKind::Original));
+    }
+
+    #[tokio::test]
+    async fn reprocessing_fetches_the_media_of_its_stages() {
+        use axum::{
+            Router, extract::Path as AxumPath, http::StatusCode, response::IntoResponse,
+            routing::get,
+        };
+        let dir = std::env::temp_dir().join(format!("kara-work-{}", crate::util::new_id()));
+        let song_dir = dir.join("song-0");
+        std::fs::create_dir_all(&song_dir).unwrap();
+        let song = serde_json::json!({
+            "id": "song-0", "title": "T", "title_reading": null, "artist": "A", "artist_reading": null,
+            "album": null, "year": null, "lang": "ja", "duration_ms": 1000, "bpm": 90.0,
+            "musical_key": null, "tags": [],
+            "source": {"platform": "youtube", "url": null, "external_id": "song-0", "uploader": null},
+            "stems": {
+                "original": {"path": "original.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0},
+                "instrumental": {"path": "instrumental.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0},
+                "lead": {"path": "vocals.flac", "mime": "audio/flac", "bytes": 0.0, "gain_db": 0.0}
+            },
+            "video": null, "cover": null, "color": null, "preview_ms": 0, "sections": [],
+            "range": {"low": 55.0, "high": 74.0, "p10": 58.0, "p90": 70.0}, "difficulty": 3.0, "parts": 1,
+            "readiness": {"playable": true, "stems": true, "lyrics": true, "timing": true, "melody": true, "video": false},
+            "quality": {"lyrics": 1.0, "timing": 1.0, "melody": 1.0, "origin": "user", "needs_review": false, "conflicts": 0},
+            "added_at": 1000.0, "added_by": null, "play_count": 0, "last_played_at": null
+        });
+        std::fs::write(song_dir.join("song.json"), serde_json::to_vec(&song).unwrap()).unwrap();
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let names = requested.clone();
+        let router = Router::new().route(
+            "/{id}/{name}",
+            get(move |AxumPath((_id, name)): AxumPath<(String, String)>| {
+                let names = names.clone();
+                async move {
+                    names.lock().unwrap().push(name.clone());
+                    if name == "original.flac" {
+                        (StatusCode::OK, b"remote-original".to_vec()).into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, "missing").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let cfg = crate::config::MediaCacheConfig {
+            sources: std::collections::HashMap::from([(
+                "default".to_owned(),
+                crate::config::MediaSourceConfig::http(format!("http://{addr}"), None),
+            )]),
+            default_source: Some("default".to_owned()),
+            songs: Default::default(),
+            cache_songs: 4,
+        };
+        let cache = crate::media_cache::MediaCache::new(Some(cfg));
+        let holds = ensure_work_media(&cache, &dir, "song-0", &[Stage::Separate]).await.unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(std::fs::read(song_dir.join("original.flac")).unwrap(), b"remote-original");
+        // When separation runs, the other stems are outputs: they must not be fetched at all, and
+        // their absence from remote storage must not fail a job that needs only the original.
+        let first = requested.lock().unwrap().clone();
+        assert!(first.iter().any(|n| n == "original.flac"), "{first:?}");
+        assert!(!first.iter().any(|n| n == "vocals.flac" || n == "instrumental.flac"), "{first:?}");
+        std::fs::remove_file(song_dir.join("original.flac")).unwrap();
+        requested.lock().unwrap().clear();
+        let holds = ensure_work_media(&cache, &dir, "song-0", &[Stage::Separate, Stage::Align])
+            .await
+            .unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(std::fs::read(song_dir.join("original.flac")).unwrap(), b"remote-original");
+        let second = requested.lock().unwrap().clone();
+        assert!(second.iter().any(|n| n == "original.flac"), "{second:?}");
+        assert!(
+            !second.iter().any(|n| n == "vocals.flac" || n == "instrumental.flac"),
+            "{second:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

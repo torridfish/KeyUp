@@ -53,6 +53,14 @@ pub enum PipelineEvent {
 pub type UploadResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
 pub type OnAir = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Called before the stages of a job touch a song that exists already. It receives the song id and
+/// the stages that are about to run, and returns a value kept alive until those stages finish
+/// (e.g. holds on downloaded media).
+pub type BeforeWork = Arc<
+    dyn Fn(String, Vec<Stage>) -> BoxFuture<'static, Result<Box<dyn std::any::Any + Send>>>
+        + Send
+        + Sync,
+>;
 
 pub struct PipelineConfig {
     /// Holds `jobs/` and `stage_times.json`.
@@ -61,6 +69,8 @@ pub struct PipelineConfig {
     /// ML stages running at once, from `ModelSettings::parallel_jobs`.
     pub parallel: u8,
     pub uploads: UploadResolver,
+    /// Part of the configuration, because `open` continues unfinished jobs at once.
+    pub before_work: Option<BeforeWork>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +137,7 @@ pub struct Pipeline {
     pub(crate) searches: Mutex<HashMap<String, (u64, CancellationToken)>>,
     /// Tells whether somebody is singing a song at the moment, see [`Pipeline::watch_songs`].
     pub(crate) on_air: RwLock<Option<OnAir>>,
+    pub(crate) before_work: Option<BeforeWork>,
     /// Held while a conflict is resolved.
     resolving: Mutex<()>,
     /// A stage that reports nothing for this long has hung.
@@ -170,6 +181,7 @@ impl Pipeline {
             adding: Default::default(),
             searches: Default::default(),
             on_air: Default::default(),
+            before_work: cfg.before_work,
             resolving: Default::default(),
             patience_ms: AtomicU64::new(30 * 60_000),
         });

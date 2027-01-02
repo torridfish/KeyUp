@@ -117,6 +117,7 @@ pub fn repair(cfg: &ServerConfig, s: &mut AppSettings) -> anyhow::Result<()> {
         part!(import);
         part!(party);
         part!(backgrounds);
+        part!(remote_storage);
         part!(skin);
         part!(ui);
         if check(s).is_err() {
@@ -321,6 +322,10 @@ pub fn languages(l: Vec<Lang>) -> ApiResult<Vec<Lang>> {
     }
     if out.is_empty() { Err(AppError::invalid("choose at least one language")) } else { Ok(out) }
 }
+/// Trim surrounding whitespace and trailing slashes, the same normalization `validate` applies.
+fn normalize_remote_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_owned()
+}
 /// Settings that may be sent to screens: without the compute host's credentials.
 pub fn public(s: &AppSettings) -> AppSettings {
     let mut s = s.clone();
@@ -330,7 +335,81 @@ pub fn public(s: &AppSettings) -> AppSettings {
     if let Some(h) = &mut s.library_host {
         h.token.clear();
     }
+    s.remote_storage.has_token = !s.remote_storage.token.is_empty();
+    s.remote_storage.token.clear();
+    s.remote_storage.token_dropped = false;
+    s.remote_storage.has_password = !s.remote_storage.password.is_empty();
+    s.remote_storage.password.clear();
+    s.remote_storage.password_dropped = false;
     s
+}
+/// Which stored remote-storage secrets were dropped because the URL changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteSecretDrops {
+    pub token: bool,
+    pub password: bool,
+}
+fn keep_secret(
+    old_value: &str,
+    new_value: &mut String,
+    patch: Option<&Value>,
+    same_host: bool,
+    old_url_empty: bool,
+) -> bool {
+    if patch.is_some_and(Value::is_null) {
+        new_value.clear();
+        return false;
+    }
+    if patch.and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
+        return false;
+    }
+    if same_host || old_url_empty {
+        if new_value.is_empty() || new_value == old_value {
+            *new_value = old_value.to_owned();
+        }
+        return false;
+    }
+    if !old_value.is_empty() && (new_value.is_empty() || new_value == old_value) {
+        new_value.clear();
+        return true;
+    }
+    false
+}
+/// Keep the stored remote storage credentials when the URL is unchanged (after normalization) and
+/// the patch leaves them empty; null removes the stored value even when the URL is unchanged. A
+/// secret saved before any URL was configured belongs to whichever URL is set next. When a real
+/// host changes and no new secret is given, drop the old secret instead of sending it to the new
+/// host, and report which ones were dropped so the screen can show a notice.
+pub fn keep_remote_secrets(
+    old: &AppSettings,
+    new: &mut AppSettings,
+    patch: &Value,
+) -> RemoteSecretDrops {
+    let obj = patch.get("remote_storage").and_then(Value::as_object);
+    let old_url = normalize_remote_url(&old.remote_storage.url);
+    let new_url = normalize_remote_url(&new.remote_storage.url);
+    let same_host = new_url == old_url;
+    let old_url_empty = old_url.is_empty();
+    let token = keep_secret(
+        &old.remote_storage.token,
+        &mut new.remote_storage.token,
+        obj.and_then(|o| o.get("token")),
+        same_host,
+        old_url_empty,
+    );
+    let password = keep_secret(
+        &old.remote_storage.password,
+        &mut new.remote_storage.password,
+        obj.and_then(|o| o.get("password")),
+        same_host,
+        old_url_empty,
+    );
+    RemoteSecretDrops { token, password }
+}
+/// Backwards-compatible helper used by older callers: keeps both secrets and reports whether the
+/// token was dropped.
+pub fn keep_remote_secret(old: &AppSettings, new: &mut AppSettings, patch: &Value) -> bool {
+    keep_remote_secrets(old, new, patch).token
 }
 /// Ordinary settings can only change the other host's name and usage (`download`, `keep_gb`), or
 /// disconnect. Changing hosts requires pairing again, so the credentials are never sent to another
@@ -370,6 +449,37 @@ pub fn validate(s: &mut AppSettings) -> ApiResult<()> {
     if s.library_host.as_ref().and_then(|h| h.keep_gb).is_some_and(|g| !(g > 0.0 && g <= 100_000.0))
     {
         return Err(AppError::invalid("library_host.keep_gb must be above 0"));
+    }
+    let r = &mut s.remote_storage;
+    r.url = normalize_remote_url(&r.url);
+    // An empty URL is valid: remote storage then falls back to the environment configuration.
+    if !r.url.is_empty() {
+        let ok = url::Url::parse(&r.url).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none_or(str::is_empty)
+                && u.query().is_none()
+                && u.fragment().is_none()
+        });
+        if !ok {
+            return Err(AppError::invalid(
+                "remote_storage.url must be an http(s) URL without credentials, query or fragment",
+            ));
+        }
+    }
+    if r.token.len() > 4096 {
+        return Err(AppError::invalid("remote_storage.token is too long"));
+    }
+    r.username = r.username.trim().to_owned();
+    if r.username.len() > 1024 {
+        return Err(AppError::invalid("remote_storage.username is too long"));
+    }
+    if r.password.len() > 4096 {
+        return Err(AppError::invalid("remote_storage.password is too long"));
+    }
+    if !(1..=1000).contains(&r.cache_songs) {
+        return Err(AppError::invalid("remote_storage.cache_songs must be 1-1000"));
     }
     validate_ice(&s.network.ice_servers)?;
     range("backgrounds.seconds", s.backgrounds.seconds as f32, 5.0, 120.0)?;
@@ -594,5 +704,195 @@ mod tests {
         a.network.https_port = a.network.port;
         assert!(validate(&mut a).is_err());
         assert!(validate(&mut s()).is_ok());
+    }
+    #[test]
+    fn remote_storage_settings_validate_and_hide_the_token() {
+        let mut a = s();
+        a.remote_storage = RemoteStorageSettings {
+            enabled: true,
+            url: "https://storage.example/".into(),
+            token: "secret".into(),
+            has_token: false,
+            token_dropped: false,
+            cache_songs: 4,
+            ..Default::default()
+        };
+        assert!(validate(&mut a).is_ok());
+        assert_eq!(a.remote_storage.url, "https://storage.example");
+        let p = public(&a);
+        assert!(p.remote_storage.token.is_empty());
+        assert!(p.remote_storage.has_token);
+        assert_eq!(a.remote_storage.token, "secret");
+        assert!(!public(&s()).remote_storage.has_token);
+
+        // An empty URL falls back to the environment, even when enabled.
+        let mut empty = s();
+        empty.remote_storage.enabled = true;
+        assert!(validate(&mut empty).is_ok());
+
+        let mut bad = s();
+        bad.remote_storage.url = "ftp://storage.example".into();
+        assert!(validate(&mut bad).is_err());
+        for url in [
+            "https://storage.example?x=1",
+            "https://storage.example/#top",
+            "https://user@storage.example",
+            "https://:password@storage.example",
+            "https://user:password@storage.example",
+        ] {
+            bad.remote_storage.url = url.into();
+            assert!(validate(&mut bad).is_err(), "{url}");
+        }
+        bad.remote_storage.url = "https://storage.example".into();
+        bad.remote_storage.cache_songs = 0;
+        assert!(validate(&mut bad).is_err());
+        bad.remote_storage.cache_songs = 1001;
+        assert!(validate(&mut bad).is_err());
+    }
+    #[test]
+    fn remote_storage_token_follows_the_url() {
+        let mut old = s();
+        old.remote_storage = RemoteStorageSettings {
+            enabled: true,
+            url: "https://old.example".into(),
+            token: "secret".into(),
+            has_token: false,
+            token_dropped: false,
+            cache_songs: 3,
+            ..Default::default()
+        };
+        let mut keep = old.clone();
+        let p = json!({"remote_storage": {"enabled": true}});
+        assert!(!keep_remote_secret(&old, &mut keep, &p));
+        assert_eq!(keep.remote_storage.token, "secret");
+
+        // A cosmetic URL edit (whitespace, trailing slash) keeps the token.
+        let mut cosmetic = old.clone();
+        cosmetic.remote_storage.url = " https://old.example/ ".into();
+        let p = json!({"remote_storage": {"url": " https://old.example/ "}});
+        assert!(!keep_remote_secret(&old, &mut cosmetic, &p));
+        assert_eq!(cosmetic.remote_storage.token, "secret");
+
+        // A token saved before any URL is set is kept when the URL is filled in.
+        let mut early = s();
+        early.remote_storage = RemoteStorageSettings {
+            enabled: true,
+            url: String::new(),
+            token: "early-secret".into(),
+            has_token: false,
+            token_dropped: false,
+            cache_songs: 3,
+            ..Default::default()
+        };
+        let mut configured = early.clone();
+        configured.remote_storage.url = "https://new.example".into();
+        let p = json!({"remote_storage": {"url": "https://new.example"}});
+        assert!(!keep_remote_secret(&early, &mut configured, &p));
+        assert_eq!(configured.remote_storage.token, "early-secret");
+
+        let mut cleared = old.clone();
+        cleared.remote_storage.url = "https://new.example".into();
+        let p = json!({"remote_storage": {"url": "https://new.example"}});
+        assert!(keep_remote_secret(&old, &mut cleared, &p));
+        assert!(cleared.remote_storage.token.is_empty());
+
+        let mut given = old.clone();
+        given.remote_storage.url = "https://new.example".into();
+        given.remote_storage.token = "new-secret".into();
+        let p = json!({"remote_storage": {"url": "https://new.example", "token": "new-secret"}});
+        assert!(!keep_remote_secret(&old, &mut given, &p));
+        assert_eq!(given.remote_storage.token, "new-secret");
+
+        let mut blank = old.clone();
+        let p = json!({"remote_storage": {"token": ""}});
+        assert!(!keep_remote_secret(&old, &mut blank, &p));
+        assert_eq!(blank.remote_storage.token, "secret");
+
+        // null removes the stored token even when the URL stays the same.
+        let mut removed = old.clone();
+        let p = json!({"remote_storage": {"token": null}});
+        assert!(!keep_remote_secret(&old, &mut removed, &p));
+        assert!(removed.remote_storage.token.is_empty());
+    }
+
+    #[test]
+    fn remote_storage_mode_defaults_and_webdav_secrets() {
+        // Older settings without the mode or WebDAV auth fields default to read-only HTTP.
+        let r: RemoteStorageSettings =
+            serde_json::from_value(json!({"enabled": true, "url": "https://dav.example"})).unwrap();
+        assert_eq!(r.mode, RemoteStorageMode::Http);
+        assert!(r.username.is_empty() && r.password.is_empty());
+        assert!(!r.has_password && !r.password_dropped);
+
+        let mut a = s();
+        a.remote_storage = RemoteStorageSettings {
+            enabled: true,
+            url: "https://dav.example/".into(),
+            mode: RemoteStorageMode::Webdav,
+            username: " alice ".into(),
+            password: "secret-pw".into(),
+            token: "secret-token".into(),
+            cache_songs: 5,
+            ..Default::default()
+        };
+        assert!(validate(&mut a).is_ok());
+        assert_eq!(a.remote_storage.url, "https://dav.example");
+        assert_eq!(a.remote_storage.username, "alice");
+        let p = public(&a);
+        assert_eq!(p.remote_storage.mode, RemoteStorageMode::Webdav);
+        assert_eq!(p.remote_storage.username, "alice");
+        assert!(p.remote_storage.token.is_empty() && p.remote_storage.password.is_empty());
+        assert!(p.remote_storage.has_token && p.remote_storage.has_password);
+        assert_eq!(a.remote_storage.token, "secret-token");
+        assert_eq!(a.remote_storage.password, "secret-pw");
+
+        // Oversized WebDAV credentials are rejected.
+        let mut bad = a.clone();
+        bad.remote_storage.username = "u".repeat(1025);
+        assert!(validate(&mut bad).is_err());
+        bad.remote_storage.username = "alice".into();
+        bad.remote_storage.password = "p".repeat(4097);
+        assert!(validate(&mut bad).is_err());
+
+        // Both secrets follow the URL: kept for the same host, dropped on a host change.
+        let old = a.clone();
+        let mut keep = old.clone();
+        let p = json!({"remote_storage": {"enabled": true}});
+        let drops = keep_remote_secrets(&old, &mut keep, &p);
+        assert_eq!((drops.token, drops.password), (false, false));
+        assert_eq!(keep.remote_storage.token, "secret-token");
+        assert_eq!(keep.remote_storage.password, "secret-pw");
+
+        let mut moved = old.clone();
+        moved.remote_storage.url = "https://other-dav.example".into();
+        let p = json!({"remote_storage": {"url": "https://other-dav.example"}});
+        let drops = keep_remote_secrets(&old, &mut moved, &p);
+        assert_eq!((drops.token, drops.password), (true, true));
+        assert!(moved.remote_storage.token.is_empty());
+        assert!(moved.remote_storage.password.is_empty());
+        assert_eq!(keep_remote_secret(&old, &mut moved.clone(), &p), true);
+
+        // Supplying new credentials on a host change does not report a drop.
+        let mut given = old.clone();
+        given.remote_storage.url = "https://other-dav.example".into();
+        given.remote_storage.token = "new-token".into();
+        given.remote_storage.password = "new-pw".into();
+        let p = json!({"remote_storage": {
+            "url": "https://other-dav.example",
+            "token": "new-token",
+            "password": "new-pw"
+        }});
+        let drops = keep_remote_secrets(&old, &mut given, &p);
+        assert_eq!((drops.token, drops.password), (false, false));
+        assert_eq!(given.remote_storage.token, "new-token");
+        assert_eq!(given.remote_storage.password, "new-pw");
+
+        // null removes a stored secret even when the URL stays the same.
+        let mut removed = old.clone();
+        let p = json!({"remote_storage": {"password": null}});
+        let drops = keep_remote_secrets(&old, &mut removed, &p);
+        assert_eq!((drops.token, drops.password), (false, false));
+        assert_eq!(removed.remote_storage.token, "secret-token");
+        assert!(removed.remote_storage.password.is_empty());
     }
 }

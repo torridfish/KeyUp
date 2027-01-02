@@ -1,4 +1,4 @@
-import type { StorageUse } from '@/lib/api';
+import type { Song, StorageUse } from '@/lib/api';
 
 export type Group = 'songs' | 'models' | 'recordings' | 'backgrounds' | 'cache' | 'other';
 const GROUP: Record<string, Group> = {
@@ -42,3 +42,26 @@ export const sameDisk = (use: StorageUse) =>
   use.library_free === null ||
   use.data_free === null ||
   Math.abs(use.library_free - use.data_free) < 5e7;
+type SongFiles = Pick<Song, 'id' | 'stems' | 'video' | 'cover'>;
+/**
+ * Songs taking the most space. New servers report the local size of each song folder; older
+ * servers have no `songs` field, so fall back to the sizes recorded in the song list.
+ */
+export function biggestSongs<T extends SongFiles>(
+  use: StorageUse,
+  songs: T[],
+  limit = 5,
+): { song: T; bytes: number }[] {
+  const local = use.songs ? new Map(use.songs.map((s) => [s.id, s.bytes])) : null;
+  return songs
+    .map((song) => ({
+      song,
+      bytes: local
+        ? (local.get(song.id) ?? 0)
+        : Object.values(song.stems).reduce((x, f) => x + (f?.bytes ?? 0), 0) +
+          (song.video?.bytes ?? 0) +
+          (song.cover?.bytes ?? 0),
+    }))
+    .sort((x, y) => y.bytes - x.bytes)
+    .slice(0, limit);
+}

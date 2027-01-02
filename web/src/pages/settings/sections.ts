@@ -266,9 +266,26 @@ export const SECTIONS: Section[] = [
   {
     id: 'library',
     icon: Library,
-    items: ['path', 'rescan', 'usage', 'limit', 'backup', 'restore', 'backup_copies'],
+    items: [
+      'path',
+      'rescan',
+      'usage',
+      'limit',
+      'remote_cache_songs',
+      'remote_enabled',
+      'remote_mode',
+      'remote_url',
+      'remote_username',
+      'remote_password',
+      'remote_token',
+      'remote_status',
+      'remote_actions',
+      'backup',
+      'restore',
+      'backup_copies',
+    ],
     words:
-      '備份 還原 backup restore 匯出 換電腦 备份 还原 导出 export migrate move disk バックアップ 復元 書き出し 引っ越し',
+      '備份 還原 backup restore 匯出 換電腦 备份 还原 导出 export migrate move disk バックアップ 復元 書き出し 引っ越し remote storage media cache token url webdav sync prefetch upload 同步 預先下載 预取 上傳 上传 書き込み プロキシ 詰釈 詮釋資料 遠端儲存 遠端 远端 远程 ストレージ リモート 缓存 快取 キャッシュ',
   },
   { id: 'api', icon: Code, member: true, items: ['f_public_api', 'tokens', 'token', 'docs'] },
   {

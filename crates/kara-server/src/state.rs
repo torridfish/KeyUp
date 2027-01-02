@@ -31,6 +31,10 @@ pub struct App {
     pub rooms: Rooms,
     pub voices: Arc<crate::rooms::Voices>,
     pub services: Services,
+    /// Metadata stays in the library; missing media files are fetched on demand and evicted LRU.
+    pub media_cache: crate::media_cache::MediaCache,
+    /// Cached remote-storage capabilities and last prefetch/sync report.
+    pub storage_sync: crate::storage_sync::SyncState,
     /// The layer that hands imports to a compute host, which is `services.imports`.
     pub remote: Arc<crate::compute::remote::Remote>,
     /// State while processing for another computer.
@@ -62,6 +66,8 @@ pub struct App {
     pub revoked: tokio::sync::broadcast::Sender<String>,
     /// Import jobs that playlist items are waiting on; the value is the (song, state) last written.
     pub list_jobs: Mutex<HashMap<Id, (Option<Id>, JobState)>>,
+    /// Songs whose chart could not be loaded from remote storage recently, until a retry is due.
+    pub outline_failures: Mutex<HashMap<Id, f64>>,
     pub uploading: Mutex<std::collections::HashSet<Id>>,
     pub exports: Mutex<HashMap<String, crate::api::archives::Ready>>,
     pub exporting: tokio::sync::Semaphore,
@@ -126,6 +132,7 @@ impl App {
         voices: crate::rooms::Voices,
         services: Services,
         remote: Arc<crate::compute::remote::Remote>,
+        media_cache: crate::media_cache::MediaCache,
     ) -> Self {
         let setup_code = (!settings.setup_done).then(new_setup_code);
         let queued: Queued = db
@@ -149,6 +156,8 @@ impl App {
             rooms,
             voices: Arc::new(voices),
             services,
+            media_cache,
+            storage_sync: Default::default(),
             remote,
             share: Default::default(),
             limiter: Limiter::default(),
@@ -160,6 +169,7 @@ impl App {
             sockets: Default::default(),
             revoked: tokio::sync::broadcast::channel(64).0,
             list_jobs: Mutex::default(),
+            outline_failures: Mutex::default(),
             uploading: Mutex::default(),
             exports: Mutex::default(),
             exporting: tokio::sync::Semaphore::new(1),
@@ -256,6 +266,31 @@ impl App {
         }
         settings::save(&self.cfg, &new)?;
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new.clone());
+        if old.remote_storage != new.remote_storage {
+            self.storage_sync.reset();
+            let old_id = crate::storage_sync::active_identity(
+                &old.remote_storage,
+                self.cfg.media_cache.clone(),
+            );
+            let new_id = crate::storage_sync::active_identity(
+                &new.remote_storage,
+                self.cfg.media_cache.clone(),
+            );
+            if old_id.is_some() && new_id.is_some() && old_id != new_id {
+                // Baselines describe one remote; a different remote or mode starts fresh. Disabling
+                // storage keeps the manifest so re-enabling the same remote keeps deletion history.
+                let _ = tokio::fs::remove_file(
+                    std::path::Path::new(&new.library_path)
+                        .join(crate::storage_sync::MANIFEST_FILE),
+                )
+                .await;
+            }
+            self.media_cache.set_config(crate::config::media_cache_config(
+                &new.remote_storage,
+                self.cfg.media_cache.clone(),
+            ));
+            self.media_cache.enforce_limit(std::path::Path::new(&new.library_path)).await;
+        }
         if new.setup_done {
             *self.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }

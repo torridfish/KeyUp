@@ -69,16 +69,22 @@ pub(crate) fn merge(
         hide_lyrics: old.hide_lyrics,
         ..new
     };
-    // Only the sound was sent.
+    // Only the sound was sent. The old cover and video win when they are on this disk; a file that
+    // was received instead is kept when the old one is gone, and an old reference is kept only if
+    // remote storage can still supply that file.
     for (was, now) in [(&old.video, &mut s.video), (&old.cover, &mut s.cover)] {
-        let Some(a) = was.as_ref().filter(|a| from.join(&a.path).is_file()) else { continue };
-        if let Some(n) = now.take() {
-            std::fs::remove_file(dir.join(n.path))?
+        let Some(a) = was.as_ref() else { continue };
+        if from.join(&a.path).is_file() {
+            if let Some(n) = now.take() {
+                std::fs::remove_file(dir.join(n.path))?
+            }
+            if std::fs::hard_link(from.join(&a.path), dir.join(&a.path)).is_err() {
+                std::fs::copy(from.join(&a.path), dir.join(&a.path))?;
+            }
+            *now = Some(asset_in(dir, &a.path, a.gain_db)?);
+        } else if now.is_none() && how.remote_media {
+            *now = Some(a.clone());
         }
-        if std::fs::hard_link(from.join(&a.path), dir.join(&a.path)).is_err() {
-            std::fs::copy(from.join(&a.path), dir.join(&a.path))?;
-        }
-        *now = Some(asset_in(dir, &a.path, a.gain_db)?);
     }
     if old.cover.is_some() {
         s.color = old.color.clone()

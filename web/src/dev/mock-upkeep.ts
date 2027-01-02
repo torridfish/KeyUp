@@ -89,6 +89,16 @@ const storage: StorageUse = {
   total: 77.272 * GB,
   library_free: 214 * GB,
   data_free: 41 * GB,
+  songs: Object.entries({
+    song0: 12.6,
+    song3: 9.4,
+    song1: 8.2,
+    song7: 6.5,
+    song2: 5.1,
+    song4: 4.0,
+    song5: 2.3,
+    song6: 2.0,
+  }).map(([id, n]) => ({ id, bytes: n * GB })),
 };
 
 const none: BackupEffect = {

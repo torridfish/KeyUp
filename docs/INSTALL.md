@@ -217,6 +217,29 @@ For every option, run `karaoke-server --help`.
 | `KARAOKE_TRUSTED_PROXY` | Reverse proxies on another computer or in a container, separated by commas, for example `192.168.1.5`. Enter only the address of the proxy, never a whole range |
 | `KARAOKE_SHARED_ADDRESS` | Addresses that many people share, separated by commas. Connections from them always count as external. Compose uses it to mark Docker's gateway. If a plain TCP tunnel runs on another computer or in a container, add its address too |
 | `KARAOKE_UNTRUSTED_LOOPBACK` | `true` means that connections from the local address do not count as the host itself. Required with plain TCP tunnels |
+| `KARAOKE_MEDIA_SOURCE` | Base URL of a remote media store; metadata stays local and missing media files are fetched as `<source>/<song id>/<file>` |
+| `KARAOKE_MEDIA_CACHE_SONGS` | With `KARAOKE_MEDIA_SOURCE` or `KARAOKE_STORAGE_CATALOG`, how many songs may keep their media files locally (LRU, default 3) |
+| `KARAOKE_MEDIA_TOKEN` | Optional bearer token for `KARAOKE_MEDIA_SOURCE` |
+| `KARAOKE_STORAGE_CATALOG` | Path to a JSON catalog with multiple HTTP sources and per-song `source`, `metadata_source` or `media_source` overrides. Replaces `KARAOKE_MEDIA_SOURCE`; missing `chart.json` and `f0.json` are fetched on demand too (other metadata stays local) |
+
+`KARAOKE_STORAGE_CATALOG` example:
+
+```json
+{
+  "default_source": "drive",
+  "sources": {
+    "drive": { "url": "http://127.0.0.1:9999" },
+    "r2": { "url": "https://example.invalid/karaoke", "token": "optional" }
+  },
+  "songs": {
+    "song-id": { "metadata_source": "drive", "media_source": "r2" }
+  }
+}
+```
+
+On-demand metadata covers `chart.json` and `f0.json` for playback, song/export, sharing and reprocessing, and room outlines. Sharing, uploading and reprocessing also fetch missing media files from remote storage; when a file an archive needs cannot be fetched, the export fails instead of producing an incomplete archive.
+
+Remote storage can also be configured on the settings page (`Settings → Remote storage`). When it is enabled with a URL it takes precedence over the environment variables above; when it is off or has no URL, the environment configuration is used instead.
 
 ## Docker and NAS
 

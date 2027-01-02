@@ -30,10 +30,14 @@ import {
   type Playlist,
   type PlaylistItem,
   type Profile,
+  type RemoteStorageMode,
   type SearchHit,
   type ServerInfo,
   type Song,
   type Stage,
+  type StorageCapabilities,
+  type SyncJobStatus,
+  type SyncReport,
 } from '@/lib/api';
 import { DEFAULT_PREFS } from '@/lib/state/prefs.svelte';
 import { room } from '@/lib/state/room.svelte';
@@ -100,6 +104,19 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
     skin: { id: null, off: [] },
     library_path: 'D:\\Karaoke\\library',
     locale: 'zh-Hant',
+    remote_storage: {
+      enabled: false,
+      url: '',
+      mode: 'http' as RemoteStorageMode,
+      token: '',
+      has_token: false,
+      token_dropped: false,
+      username: '',
+      password: '',
+      has_password: false,
+      password_dropped: false,
+      cache_songs: 3,
+    },
     backgrounds: { enabled: true, when: 'no_artwork', seconds: 20, shuffle: true },
     difficulty: 'normal',
     ui: DEFAULT_PREFS,
@@ -218,6 +235,9 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
   info.start = s.start;
   let cur = s,
     invite: LinkStatus = { state: 'off', changed: false };
+  let remoteCaps: StorageCapabilities | null = null,
+    lastRemoteSync: SyncReport | null = null,
+    remoteJob: SyncJobStatus | null = null;
   // ?link: the invite link is already created; ?linkfail: creation fails; ?own: a custom URL is set
   if (flag('link')) {
     invite = {
@@ -1081,7 +1101,49 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
       if (method === 'PATCH') {
         const b = body as Patch<AppSettings>;
         if (b.network?.port === 80) throw fail('conflict', 409);
+        const beforeRemote = cur.remote_storage;
         cur = apply(cur, b);
+        if (b.remote_storage) {
+          const pr = b.remote_storage as Record<string, unknown>;
+          const oldUrl = beforeRemote.url.trim().replace(/\/+$/, '');
+          const newUrl = cur.remote_storage.url.trim().replace(/\/+$/, '');
+          const same = oldUrl === '' || oldUrl === newUrl;
+          const secret = (key: 'token' | 'password') => {
+            const had = key === 'token' ? beforeRemote.has_token : beforeRemote.has_password;
+            let has = had,
+              dropped = false;
+            if (key in pr) {
+              const v = pr[key];
+              if (v === null) has = false;
+              else if (v) has = true;
+              else if (same) has = had;
+              else {
+                has = false;
+                dropped = had;
+              }
+            } else if (!same) {
+              dropped = had;
+              has = false;
+            }
+            return { has, dropped };
+          };
+          const token = secret('token');
+          const pass = secret('password');
+          cur = {
+            ...cur,
+            remote_storage: {
+              ...cur.remote_storage,
+              token: '',
+              password: '',
+              has_token: token.has,
+              token_dropped: token.dropped,
+              has_password: pass.has,
+              password_dropped: pass.dropped,
+            },
+          };
+          remoteCaps = null;
+          lastRemoteSync = null;
+        }
         if (b.models && 'tier' in b.models)
           for (const j of jobs)
             if (j.state === 'waiting_for_gpu') {
@@ -1103,6 +1165,74 @@ export function systemMock({ info, me, profiles, songs, jobs, hits }: World) {
     }
     const up = await mockUpkeep(method, p, body, cur.features.public_api);
     if (up !== UNHANDLED) return up;
+    if (p === '/storage/status' && method === 'GET') {
+      const r = cur.remote_storage;
+      return {
+        configured: r.enabled && !!r.url.trim(),
+        enabled: r.enabled,
+        mode: r.mode,
+        url: r.url,
+        capabilities: remoteCaps,
+        last_sync: lastRemoteSync,
+        job: remoteJob,
+      };
+    }
+    if (p === '/storage/job') {
+      if (method === 'DELETE') {
+        if (remoteJob) remoteJob = { ...remoteJob, cancel_requested: true };
+        return undefined;
+      }
+      return remoteJob ? structuredClone(remoteJob) : null;
+    }
+    if (p === '/storage/resolve' && method === 'POST') return undefined;
+    if (
+      (p === '/storage/probe' ||
+        p === '/storage/prefetch' ||
+        p === '/storage/sync' ||
+        p === '/storage/upload') &&
+      method === 'POST'
+    ) {
+      const r = cur.remote_storage;
+      if (!r.enabled || !r.url.trim()) throw fail('invalid_input', 400);
+      if (p === '/storage/probe') {
+        const webdav = r.mode === 'webdav';
+        remoteCaps = {
+          configured: true,
+          mode: r.mode,
+          url: r.url,
+          reachable: true,
+          readable: true,
+          webdav,
+          writable: webdav,
+          error: null,
+        };
+        return structuredClone(remoteCaps);
+      }
+      if (remoteJob?.running) throw fail('conflict', 409);
+      if (p !== '/storage/prefetch' && r.mode !== 'webdav') throw fail('forbidden', 403);
+      const kind =
+        p === '/storage/prefetch' ? 'prefetch' : p === '/storage/sync' ? 'sync' : 'upload';
+      const now = Date.now();
+      lastRemoteSync = {
+        kind,
+        started_at: now,
+        finished_at: now,
+        songs: [],
+        conflicts: [],
+        errors: [],
+        counts: { songs: 0, downloaded: 0, uploaded: 0, skipped: 0, conflicts: 0, errors: 0 },
+      };
+      remoteJob = {
+        kind,
+        started_at: now,
+        finished_at: now,
+        running: false,
+        songs_total: 0,
+        songs_done: 0,
+        cancel_requested: false,
+      };
+      return structuredClone(remoteJob);
+    }
     if (p === '/models') return structuredClone(models);
     if (p === '/models/plan') {
       await new Promise((r) => setTimeout(r, 200));

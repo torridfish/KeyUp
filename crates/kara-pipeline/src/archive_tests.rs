@@ -874,7 +874,7 @@ async fn redone(r: &Rig, edit: impl Fn(&mut Song, &mut Chart), how: Redone) -> R
     r.p.import_redone(&f, how, &Control::default()).await
 }
 fn how(keep_chart: bool, new_lyrics: bool) -> Redone {
-    Redone { song: "mine".into(), keep_chart, new_lyrics }
+    Redone { song: "mine".into(), keep_chart, new_lyrics, remote_media: false }
 }
 #[tokio::test]
 async fn a_song_made_elsewhere_keeps_what_belongs_to_this_library() {
@@ -939,4 +939,129 @@ async fn only_new_voices_leave_the_chart_alone() {
     let e = redone(&r, |_, _| {}, how(false, false)).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert!(tidy_root(&r));
+}
+
+/// A video that exists only in remote storage keeps its reference when another computer redoes the
+/// song without sending a video.
+#[tokio::test]
+async fn redo_keeps_a_remote_video_reference() {
+    let r = Rig::new();
+    let lib = r.p.library();
+    full(lib, "mine", "My title");
+    let old = lib.require("mine").unwrap();
+    assert!(old.video.is_some());
+    fs::remove_file(lib.dir("mine").unwrap().join("video.mp4")).unwrap();
+
+    let other = Rig::new();
+    let olib = other.p.library();
+    full(olib, ID, "original");
+    olib.update(ID, |s| s.video = None).unwrap();
+    fs::remove_file(olib.dir(ID).unwrap().join("video.mp4")).unwrap();
+    let f = r.dir.path().join("redone.kara");
+    save(&other.p, &opts(&[ID]), None, &f);
+
+    let s =
+        r.p.import_redone(
+            &f,
+            Redone {
+                song: "mine".into(),
+                keep_chart: false,
+                new_lyrics: false,
+                remote_media: true,
+            },
+            &Control::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.video, old.video);
+    assert!(s.readiness.video);
+    assert!(!lib.dir("mine").unwrap().join("video.mp4").exists());
+}
+
+/// A video received from the other computer is kept when the old file is no longer on this disk,
+/// rather than being deleted and replaced by a reference to a file that exists nowhere.
+#[tokio::test]
+async fn redo_keeps_a_received_video_when_the_old_file_is_gone() {
+    let r = Rig::new();
+    let lib = r.p.library();
+    full(lib, "mine", "My title");
+    fs::remove_file(lib.dir("mine").unwrap().join("video.mp4")).unwrap();
+
+    let other = Rig::new();
+    let olib = other.p.library();
+    full(olib, ID, "original");
+    let received: Vec<u8> = [b"\0\0\0\x18ftypmp42".as_slice(), &[3; 1000]].concat();
+    fs::write(olib.dir(ID).unwrap().join("video.mp4"), &received).unwrap();
+    let f = r.dir.path().join("redone.kara");
+    save(&other.p, &opts(&[ID]), None, &f);
+
+    let s =
+        r.p.import_redone(
+            &f,
+            Redone {
+                song: "mine".into(),
+                keep_chart: false,
+                new_lyrics: false,
+                remote_media: false,
+            },
+            &Control::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.video.as_ref().map(|v| v.path.as_str()), Some("video.mp4"));
+    assert_eq!(fs::read(lib.dir("mine").unwrap().join("video.mp4")).unwrap(), received);
+    assert!(s.readiness.video);
+}
+
+/// Without remote storage the old video reference cannot be kept when nothing was received.
+#[tokio::test]
+async fn redo_drops_a_video_that_is_gone_without_remote_storage() {
+    let r = Rig::new();
+    let lib = r.p.library();
+    full(lib, "mine", "My title");
+    fs::remove_file(lib.dir("mine").unwrap().join("video.mp4")).unwrap();
+
+    let other = Rig::new();
+    let olib = other.p.library();
+    full(olib, ID, "original");
+    olib.update(ID, |s| s.video = None).unwrap();
+    fs::remove_file(olib.dir(ID).unwrap().join("video.mp4")).unwrap();
+    let f = r.dir.path().join("redone.kara");
+    save(&other.p, &opts(&[ID]), None, &f);
+
+    let s =
+        r.p.import_redone(
+            &f,
+            Redone {
+                song: "mine".into(),
+                keep_chart: false,
+                new_lyrics: false,
+                remote_media: false,
+            },
+            &Control::default(),
+        )
+        .await
+        .unwrap();
+    assert!(s.video.is_none());
+    assert!(!s.readiness.video);
+    assert!(!lib.dir("mine").unwrap().join("video.mp4").exists());
+}
+
+#[test]
+fn export_lists_only_the_selected_assets() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = Library::open(d.path().join("lib")).unwrap();
+    let song = full(&lib, ID, "T");
+    let all = opts(&[ID]);
+    assert_eq!(
+        export_asset_names(&song, &all),
+        ["cover.jpg", "instrumental.flac", "original.flac", "video.mp4", "vocals.flac"]
+    );
+    let small = ExportOptions { video: false, original: false, ..all };
+    assert_eq!(
+        export_asset_names(&song, &small),
+        ["cover.jpg", "instrumental.flac", "vocals.flac"]
+    );
+    let no_cover = Song { cover: None, ..(*song).clone() };
+    assert!(!export_asset_names(&no_cover, &small).contains(&"cover.jpg".to_string()));
 }

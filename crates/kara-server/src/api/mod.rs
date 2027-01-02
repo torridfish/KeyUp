@@ -14,6 +14,7 @@ pub mod reviews;
 pub mod rooms;
 pub mod skins;
 pub mod songs;
+pub mod storage;
 pub mod system;
 pub mod takes;
 pub mod upkeep;
@@ -81,6 +82,13 @@ pub fn router() -> Router<AppState> {
         .route("/tools/{id}/rollback", post(upkeep::rollback_tool))
         .route("/library/rescan", post(upkeep::rescan))
         .route("/storage", get(upkeep::storage))
+        .route("/storage/status", get(storage::status))
+        .route("/storage/probe", post(storage::probe))
+        .route("/storage/job", get(storage::job).delete(storage::cancel))
+        .route("/storage/prefetch", post(storage::prefetch))
+        .route("/storage/sync", post(storage::sync))
+        .route("/storage/upload", post(storage::upload))
+        .route("/storage/resolve", post(storage::resolve))
         .route("/backup", get(backup::download))
         .route("/backup/copies", get(backup::copies))
         .route("/backup/preview", post(backup::upload).layer(DefaultBodyLimit::disable()))

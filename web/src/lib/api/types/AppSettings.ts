@@ -8,6 +8,7 @@ import type { LibraryHost } from "./LibraryHost";
 import type { ModelSettings } from "./ModelSettings";
 import type { NetworkSettings } from "./NetworkSettings";
 import type { PartySettings } from "./PartySettings";
+import type { RemoteStorageSettings } from "./RemoteStorageSettings";
 import type { Scenario } from "./Scenario";
 import type { SceneSettings } from "./SceneSettings";
 import type { SkinChoice } from "./SkinChoice";
@@ -22,7 +23,11 @@ scenes: { [key in Scenario]?: SceneSettings }, start: StartPage, library_path: s
 /**
  * When set, songs are stored on this host.
  */
-library_host?: LibraryHost | null, network: NetworkSettings, import: ImportSettings, party: PartySettings, backgrounds: BackgroundSettings, 
+library_host?: LibraryHost | null, 
+/**
+ * Remote media storage configured from the settings page.
+ */
+remote_storage: RemoteStorageSettings, network: NetworkSettings, import: ImportSettings, party: PartySettings, backgrounds: BackgroundSettings, 
 /**
  * Which skin the stage of this host uses.
  */

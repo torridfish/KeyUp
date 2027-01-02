@@ -155,6 +155,8 @@ pub(super) struct Work {
     pub(super) cancel: CancellationToken,
     /** When data from the other side was last received. */
     heard: Instant,
+    /// Media files this job needs, kept from being evicted until the job is gone.
+    pub(super) holds: Arc<Mutex<Vec<crate::media_cache::MediaCacheHold>>>,
 }
 
 impl Work {
@@ -172,6 +174,8 @@ pub struct Remote {
     models: Arc<dyn ModelService>,
     pub(super) db: Db,
     pub(super) dir: PathBuf,
+    /// Shared with [`App`](crate::state::App): remote media is fetched through the same cache.
+    pub(super) media_cache: crate::media_cache::MediaCache,
     settings: RwLock<AppSettings>,
     work: Mutex<HashMap<Id, Work>>,
     pub(super) events: broadcast::Sender<ImportEvent>,
@@ -211,6 +215,7 @@ impl Remote {
         db: Db,
         data: &std::path::Path,
         settings: &AppSettings,
+        media_cache: crate::media_cache::MediaCache,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -220,6 +225,7 @@ impl Remote {
             models: services.models.clone(),
             db,
             dir: data.join("compute"),
+            media_cache,
             settings: RwLock::new(settings.clone()),
             work: Mutex::default(),
             events: broadcast::channel(1024).0,
@@ -300,8 +306,12 @@ impl Remote {
             })
             .await
             .unwrap_or_default();
+        let mut resume = Vec::new();
         for r in recs.iter().filter_map(|j| serde_json::from_str::<Rec>(j).ok()) {
             let (id, run) = (r.job.id.clone(), active(&r.job) && r.inner_id.is_none());
+            let hold = run
+                && r.redo.as_ref().is_some_and(|s| s.iter().any(needs_models))
+                && r.job.song_id.is_some();
             self.lock().insert(
                 id.clone(),
                 Work {
@@ -309,15 +319,41 @@ impl Remote {
                     poke: Default::default(),
                     cancel: self.stop.child_token(),
                     heard: Instant::now(),
+                    holds: Default::default(),
                 },
             );
             if run {
-                self.spawn(id);
+                resume.push((id, hold));
             }
+        }
+        for (id, hold) in resume {
+            self.spawn_resumed(id, hold);
         }
         self.catch_up().await;
         self.resume_sync().await;
         tokio::spawn(me.follow_library());
+    }
+    /// Fetches and holds the original recording of a resumed reprocessing job.
+    async fn resume_original_hold(&self, id: &str) {
+        let Some(song) = self.lock().get(id).and_then(|w| {
+            (w.rec.inner_id.is_none() && active(&w.rec.job))
+                .then(|| w.rec.job.song_id.clone())
+                .flatten()
+        }) else {
+            return;
+        };
+        match self.hold_original(&song).await {
+            Ok(Some(h)) => {
+                let g = self.lock();
+                let Some(w) = g.get(id).filter(|w| w.rec.inner_id.is_none() && active(&w.rec.job))
+                else {
+                    return;
+                };
+                w.holds.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("resume {id}: cannot fetch the original: {e}"),
+        }
     }
     async fn forward(&self, e: ImportEvent) {
         let _order = self.handover.read().await;
@@ -385,6 +421,10 @@ impl Remote {
             if w.rec.job.state != JobState::WaitingForGpu {
                 w.rec.job.gpu = None;
             }
+            // A finished or locally taken-over job no longer needs its original kept on disk.
+            if !active(&w.rec.job) || w.rec.inner_id.is_some() {
+                w.holds.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             w.rec.clone()
         };
         if save {
@@ -451,6 +491,29 @@ impl Remote {
     fn spawn(&self, id: Id) {
         if let Some(me) = self.arc() {
             tokio::spawn(async move { me.run(&id).await });
+        }
+    }
+    /// Spawns a job restored after a restart. A redo job handed to another computer needs the
+    /// original recording again; fetch it inside the task so a slow source cannot delay startup.
+    fn spawn_resumed(&self, id: Id, hold: bool) {
+        if let Some(me) = self.arc() {
+            tokio::spawn(async move {
+                let Some(token) = me.get(&id).map(|w| w.cancel.clone()) else { return };
+                if hold {
+                    let cancelled = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => true,
+                        _ = me.resume_original_hold(&id) => false,
+                    };
+                    if cancelled {
+                        return;
+                    }
+                }
+                if token.is_cancelled() {
+                    return;
+                }
+                me.run(&id).await;
+            });
         }
     }
     async fn run(&self, id: &str) {
@@ -915,11 +978,16 @@ impl Remote {
                 .read(move |c| library::get(c, &i))
                 .await?
                 .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+            let remote = [old.video.as_ref(), old.cover.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|a| self.media_cache.can_supply(&old.id, &a.path));
             let how = Redone {
                 keep_chart: stages.iter().all(|s| matches!(s, Stage::Separate | Stage::Package))
                     && old.mode == ImportMode::Full
                     && old.readiness.melody,
                 new_lyrics: stages.contains(&Stage::Lyrics),
+                remote_media: remote,
                 song,
             };
             return self.archives.import_redone(file.into(), how).await;
@@ -1138,6 +1206,7 @@ impl Remote {
                 poke: Default::default(),
                 cancel: self.stop.child_token(),
                 heard: Instant::now(),
+                holds: Default::default(),
             },
         );
         let _ = self.events.send(ImportEvent::Job(Box::new(job.clone())));
@@ -1245,6 +1314,29 @@ impl Remote {
             return Err(ApiError::new(ErrorCode::Conflict, "this song is being processed"));
         }
         Ok(())
+    }
+    /// Fetches the original recording from remote storage and keeps it until the returned hold is
+    /// dropped. Returns `None` when the song has no original or it is not available anywhere.
+    async fn hold_original(
+        &self,
+        song: &str,
+    ) -> SvcResult<Option<crate::media_cache::MediaCacheHold>> {
+        let i = song.to_string();
+        let s = self
+            .read(move |c| library::get(c, &i))
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+        let Some(original) = s.stems.get(StemKind::Original.key()) else { return Ok(None) };
+        let hold = self.media_cache.hold(song);
+        let lib = self.library();
+        if let Err(e) = self.media_cache.ensure(&lib, song, &original.path).await {
+            if e.0.code == ErrorCode::NotFound {
+                return Ok(None);
+            }
+            return Err(e.0);
+        }
+        let path = library::dir(&lib, song).map_err(plain)?.join(&original.path);
+        Ok(path.is_file().then_some(hold))
     }
     /// Starts over with a new cancellation token.
     pub(super) fn restart(&self, id: &str) {
@@ -1650,6 +1742,9 @@ impl ImportService for Remote {
         self.not_away(song)?;
         self.inner.undo_fix(song, discard_edits).await
     }
+    fn before_work(&self, f: kara_pipeline::BeforeWork) {
+        self.inner.before_work(f)
+    }
     fn watch_songs(&self, f: OnAir) {
         *self.singing.write().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
         self.inner.watch_songs(f);
@@ -1780,14 +1875,42 @@ impl ImportService for Remote {
         by: Option<Id>,
     ) -> SvcResult<ImportJob> {
         self.not_away(song)?;
+        // Check first whether another computer will do the work, so a local job never fetches the
+        // original from remote storage (a storage outage must not fail work that does not need it).
+        if !stages.iter().any(needs_models) || !self.hands_out().await {
+            return self.redo_here(song, stages, by).await;
+        }
+        let i = song.to_string();
+        let s = self
+            .read(move |c| library::get(c, &i))
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "song not found"))?;
+        let whole = s.mode == ImportMode::Simple || stages.contains(&Stage::Separate);
+        if s.away
+            || !whole && self.capable().await
+            || !s.stems.contains_key(StemKind::Original.key())
+        {
+            return self.redo_here(song, stages, by).await;
+        }
+        // A compute host starts from the recording. It may have been evicted from remote storage,
+        // so fetch and hold it before `redo_away` checks whether it is here; otherwise the song
+        // silently falls back to processing on this machine.
+        let hold = self.hold_original(song).await?;
         let Some(req) = self.redo_away(song, &stages).await? else {
+            drop(hold);
             return self.redo_here(song, stages, by).await;
         };
         let busy = |j: &ImportJob| active(j) && j.song_id.as_deref() == Some(song);
         if self.inner.jobs().await.iter().any(busy) {
             return Err(ApiError::new(ErrorCode::Conflict, "this song is being processed"));
         }
-        self.begin(req, by, None, false, vec![], Some((song.into(), stages))).await
+        let job = self.begin(req, by, None, false, vec![], Some((song.into(), stages))).await?;
+        if let Some(h) = hold
+            && let Some(w) = self.lock().get(&job.id)
+        {
+            w.holds.lock().unwrap_or_else(|e| e.into_inner()).push(h)
+        }
+        Ok(job)
     }
     async fn lyric_candidates(&self, song: &str) -> SvcResult<Vec<LyricCandidate>> {
         self.inner.lyric_candidates(song).await

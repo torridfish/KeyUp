@@ -91,6 +91,7 @@ pub trait ImportService: Send + Sync {
     }
     /// Tell the importer which songs are being sung.
     fn watch_songs(&self, _on_air: Arc<dyn Fn(&str) -> bool + Send + Sync>) {}
+    fn before_work(&self, _f: kara_pipeline::BeforeWork) {}
     /// Reject this unreviewed song: stop the job and delete it. Same as `cancel` when the song is
     /// already in the library or someone else also imported it.
     async fn discard(&self, id: &str) -> SvcResult<()> {
@@ -362,6 +363,8 @@ pub struct StageLoad {
     pub difficulty: Difficulty,
     pub f0: Option<F0Track>,
     pub scoring: bool,
+    /// Keeps the media cache from evicting this song while the native engine plays it.
+    pub media_hold: Option<std::sync::Arc<crate::media_cache::MediaCacheHold>>,
 }
 /// One file per microphone, without backing track or effects.
 #[derive(Debug, Clone, Default)]

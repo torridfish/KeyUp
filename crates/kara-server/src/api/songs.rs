@@ -307,6 +307,7 @@ pub async fn chart(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     auth.reader()?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let (ch, v) = chart_at(&app, &id).await?.ok_or_else(|| AppError::not_found("chart"))?;
     Ok(with_version(ch, &v))
 }
@@ -323,6 +324,8 @@ pub async fn put_chart(
     library::validate_chart(&ch, &s)?;
     ch.version = PACKAGE_VERSION;
     let expected = if_match(&headers)?;
+    // Remote media is fetched before the lock so one slow server does not block every song.
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let _one = app.chart_lock.lock().await;
     let old = chart_at(&app, &id).await?;
     unchanged(old.as_ref(), expected.as_deref())?;
@@ -376,6 +379,7 @@ pub async fn beats(
 ) -> ApiResult<Response> {
     auth.reader()?;
     song(&app, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let (b, v) = chart_at(&app, &id)
         .await?
         .map(|(c, v)| (Beats { beats_ms: c.beats_ms, downbeats_ms: c.downbeats_ms }, v))
@@ -398,6 +402,7 @@ pub async fn f0(
     Path(id): Path<String>,
 ) -> ApiResult<Json<F0Track>> {
     auth.reader()?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     Ok(Json(package(&app, &id, "f0.json").await?.ok_or_else(|| AppError::not_found("f0 track"))?))
 }
 pub async fn conflicts(
@@ -425,6 +430,8 @@ pub async fn resolve_conflict(
     auth.member()?;
     let s = song(&app, &id).await?;
     let expected = if_match(&headers)?;
+    // Fetch before the lock, then read and check the revision under it.
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let _one = app.chart_lock.lock().await;
     if let Some(r) =
         app.services.imports.resolve_conflict(&id, &cid, b.use_heard, expected.as_deref()).await
@@ -518,6 +525,9 @@ pub async fn apply_lyrics(
         Apply::Candidate { origin, external_id } => LyricChoice::Candidate { origin, external_id },
     };
     let expected = if_match(&headers)?;
+    // Fetch before taking the lock so network waits do not block other charts.
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     let _one = app.chart_lock.lock().await;
     unchanged(chart_at(&app, &id).await?.as_ref(), expected.as_deref())?;
     Ok((
@@ -545,6 +555,8 @@ pub async fn reprocess(
     if b.stages.is_empty() {
         return Err(AppError::invalid("stages is empty"));
     }
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "f0.json").await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(app.services.imports.reprocess(&id, b.stages, Some(me.id.clone())).await?),
@@ -589,7 +601,9 @@ pub async fn file(
     if !mime.starts_with("image/") {
         app.remote.library.touch(&id);
     }
-    let path = library::dir(&app.library(), &id)?.join(&name);
+    // Covers are fetched on demand like media, but the cache never indexes or touches LRU for
+    // them, so they are never evicted and an image request does not reorder the cache.
+    let path = app.media_cache.ensure(&app.library(), &id, &name).await?;
     // Reprocessing replaces files: only URLs with ?v= are cached permanently; the rest are
     // revalidated by ETag every time.
     let cache = if v.v.is_some() {
@@ -616,6 +630,7 @@ pub async fn export(
         return Err(AppError::invalid("format must be lrc, elrc, ass, ttml, ultrastar or srt"));
     }
     let s = song(&app, &id).await?;
+    app.media_cache.ensure_optional(&app.library(), &id, "chart.json").await?;
     let ch: Chart =
         package(&app, &id, "chart.json").await?.ok_or_else(|| AppError::not_found("chart"))?;
     let (mime, bytes) = app.services.lyrics.export(&s, &ch, &q.format)?;

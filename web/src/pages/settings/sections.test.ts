@@ -17,7 +17,7 @@ const VIEW: Record<string, string[]> = {
   network: ['Network', 'Ice'],
   party: ['Party'],
   users: ['Users'],
-  library: ['Library', 'Backup'],
+  library: ['Library', 'RemoteStorage', 'Backup'],
   api: ['ApiInfo', 'Tokens'],
   about: ['About'],
 };
