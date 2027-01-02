@@ -1140,6 +1140,8 @@ export default {
     cap_read_only: '唯讀',
     cap_writable: '可寫入',
     probe: '測試連線',
+    probe_ok: '連線成功',
+    probe_fail: '連線失敗',
     prefetch: '預先下載詮釋資料',
     sync: '立即同步',
     upload: '上傳缺少的檔案',

@@ -1148,6 +1148,8 @@ export default {
     cap_read_only: '只读',
     cap_writable: '可写入',
     probe: '测试连接',
+    probe_ok: '连接成功',
+    probe_fail: '连接失败',
     prefetch: '预取元数据',
     sync: '立即同步',
     upload: '上传缺少的文件',

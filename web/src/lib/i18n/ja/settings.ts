@@ -1367,6 +1367,8 @@ export default {
     cap_read_only: '読み取り専用',
     cap_writable: '書き込み可能',
     probe: '接続をテスト',
+    probe_ok: '接続に成功しました',
+    probe_fail: '接続に失敗しました',
     prefetch: 'メタデータを先読み',
     sync: '今すぐ同期',
     upload: '不足ファイルをアップロード',

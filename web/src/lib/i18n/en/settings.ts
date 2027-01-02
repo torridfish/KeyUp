@@ -1397,6 +1397,8 @@ export default {
     cap_read_only: 'read-only',
     cap_writable: 'writable',
     probe: 'Test connection',
+    probe_ok: 'Connection works',
+    probe_fail: 'Connection failed',
     prefetch: 'Prefetch metadata',
     sync: 'Sync now',
     upload: 'Upload missing',

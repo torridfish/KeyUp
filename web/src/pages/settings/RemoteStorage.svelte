@@ -31,6 +31,7 @@
   let job = $state<SyncJobStatus | null>(null);
   let busy = $state<'' | 'probe' | 'prefetch' | 'sync' | 'upload' | 'resolve'>('');
   let failure = $state<string | null>(null);
+  let probe = $state<'ok' | 'fail' | null>(null);
   const write = $derived(canWrite(shownMode, caps));
 
   async function refreshStatus() {
@@ -69,6 +70,7 @@
       if (saved === false) return;
       if (kind === 'probe') {
         caps = await upkeep.remoteProbe();
+        probe = caps.error || !caps.reachable ? 'fail' : 'ok';
       } else {
         const started =
           kind === 'prefetch'
@@ -122,6 +124,7 @@
     if (p.remote_storage) {
       caps = null;
       failure = null;
+      probe = null;
     }
     const ok = await store.save(p, opts);
     if (ok && p.remote_storage) {
@@ -238,6 +241,11 @@
         {t('settings.remote.auth_none')}
       {/if}
     </p>
+    {#if probe === 'ok'}
+      <p class="probe ok" role="status">{t('settings.remote.probe_ok')}</p>
+    {:else if probe === 'fail'}
+      <p class="probe bad" role="alert">{t('settings.remote.probe_fail')}</p>
+    {/if}
     {#if caps?.error}
       <div class="badges"><span class="badge bad">{caps.error}</span></div>
     {/if}
@@ -409,8 +417,16 @@
   .badge.bad {
     background: color-mix(in srgb, var(--bad) 22%, transparent);
   }
-  .failure {
+  .failure,
+  .probe.bad {
     color: var(--bad);
+  }
+  .probe.ok {
+    color: var(--ok, #3ba55d);
+    font-weight: 700;
+  }
+  .probe.bad {
+    font-weight: 700;
   }
   .job {
     color: var(--accent);
