@@ -340,23 +340,23 @@ export default {
     },
     remote_mode: {
       l: '連線方式',
-      h: 'HTTP 只在需要時讀取檔案。WebDAV 還可以寫入、預先下載詮釋資料並雙向同步。',
+      h: '選擇 HTTP 或 WebDAV。',
     },
     remote_username: {
       l: 'WebDAV 使用者名稱',
-      h: '基本驗證的使用者名稱。留空則改用 Bearer 權杖。',
+      h: '基本驗證的使用者名稱。若伺服器用 Bearer，請改用存取權杖。',
     },
     remote_password: {
-      l: 'WebDAV password',
-      h: '只存在伺服器上，之後不會再顯示；留空會保留已存的 password。',
+      l: 'WebDAV 密碼',
+      h: '只存在伺服器上，之後不會再顯示；留空會保留已存的密碼。',
     },
     remote_status: {
       l: '儲存狀態',
-      h: '目前設定的儲存空間、可用功能，以及上次預先下載或同步的結果、衝突與錯誤。',
+      h: '目前設定的儲存空間，以及上次預先下載或同步的結果、衝突與錯誤。',
     },
     remote_actions: {
       l: '測試、預先下載與同步',
-      h: '測試連線、把詮釋資料下載到曲庫資料夾、雙向同步，或透過 WebDAV 上傳缺少的檔案。',
+      h: '測試連線、預先下載詮釋資料、同步或上傳缺少的檔案。',
     },
     docs: { l: 'API 文件', h: '列出所有可用的操作，可以直接在頁面上測試。' },
     tokens: { l: 'API 憑證', h: '讓其他程式以你的帳號操作。無法用來變更設定或管理帳號。' },
@@ -1115,6 +1115,7 @@ export default {
   },
   remote: {
     url_placeholder: 'https://storage.example.com',
+    overview: 'HTTP 唯讀；WebDAV 可以讀寫並同步。',
     token_placeholder: '留空以保留已存的權杖',
     token_new_placeholder: 'Bearer 權杖',
     remove: '移除權杖',
@@ -1142,6 +1143,9 @@ export default {
     probe: '測試連線',
     probe_ok: '連線成功',
     probe_fail: '連線失敗',
+    auth_not_saved: '尚未儲存；輸入新的登入資訊並儲存後才會切換。',
+    save_failed: '無法儲存設定',
+    turn_on_hint: '請先啟用遠端儲存再測試。',
     sign_in: '設定登入資訊',
     remove_sign_in: '移除登入資訊',
     auth_method: '驗證方式',

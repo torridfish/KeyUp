@@ -346,23 +346,23 @@ export default {
     },
     remote_mode: {
       l: '连接方式',
-      h: 'HTTP 只在需要时读取文件。WebDAV 还可以写入、预取元数据并双向同步。',
+      h: '选择 HTTP 或 WebDAV。',
     },
     remote_username: {
       l: 'WebDAV 用户名',
-      h: '基本认证的用户名。留空则改用 Bearer 令牌。',
+      h: '基本验证的用户名。若服务器使用 Bearer，请改用访问令牌。',
     },
     remote_password: {
-      l: 'WebDAV password',
-      h: '只保存在服务器上，之后不会再显示；留空会保留已保存的 password。',
+      l: 'WebDAV 密码',
+      h: '只保存在服务器上，之后不会再显示；留空会保留已保存的密码。',
     },
     remote_status: {
       l: '存储状态',
-      h: '当前配置的存储、可用功能，以及上次预取或同步的结果、冲突和错误。',
+      h: '当前配置的存储空间，以及上次预取或同步的结果、冲突与错误。',
     },
     remote_actions: {
       l: '测试、预取和同步',
-      h: '测试连接、把元数据下载到曲库文件夹、双向同步，或通过 WebDAV 上传缺少的文件。',
+      h: '测试连接、预取元数据、同步或上传缺少的文件。',
     },
     docs: { l: 'API 文档', h: '列出所有可用的操作，可以直接在页面上测试。' },
     tokens: { l: 'API 令牌', h: '让其他程序以你的账号操作。不能用来更改设置或管理账号。' },
@@ -1123,6 +1123,7 @@ export default {
   },
   remote: {
     url_placeholder: 'https://storage.example.com',
+    overview: 'HTTP 只读；WebDAV 可以读写并同步。',
     token_placeholder: '留空以保留已保存的令牌',
     token_new_placeholder: 'Bearer 令牌',
     remove: '移除令牌',
@@ -1150,6 +1151,9 @@ export default {
     probe: '测试连接',
     probe_ok: '连接成功',
     probe_fail: '连接失败',
+    auth_not_saved: '尚未保存；输入新的凭据并保存后才会切换。',
+    save_failed: '无法保存设置',
+    turn_on_hint: '请先启用远程存储再测试。',
     sign_in: '添加登录信息',
     remove_sign_in: '移除登录信息',
     auth_method: '验证方式',

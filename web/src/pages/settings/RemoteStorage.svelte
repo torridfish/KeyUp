@@ -36,11 +36,16 @@
   let authOpen = $state(false);
   let webdavAuth = $state<'basic' | 'bearer' | null>(null);
   const hasBasic = $derived(!!r.username.trim());
-  const modeHasAuth = $derived(r.mode === 'http' ? r.has_token : hasBasic || r.has_token);
+  const hasStored = $derived(hasBasic || r.has_password || r.has_token);
+  const modeHasAuth = $derived(r.mode === 'http' ? r.has_token : hasStored);
   const authMethod = $derived(
     webdavAuth ?? (hasBasic ? 'basic' : r.has_token ? 'bearer' : 'basic'),
   );
   const showAuth = $derived(authOpen || modeHasAuth);
+  const savedAuthMethod = $derived(hasBasic ? 'basic' : r.has_token ? 'bearer' : 'basic');
+  const pendingAuth = $derived(
+    r.mode === 'webdav' && webdavAuth !== null && webdavAuth !== savedAuthMethod,
+  );
 
   async function chooseMode(v: RemoteStorageMode) {
     webdavAuth = null;
@@ -90,7 +95,10 @@
     try {
       // Wait for pending settings saves so syncing uses the URL or mode just typed.
       const saved = await store.settled();
-      if (saved === false) return;
+      if (saved === false) {
+        failure = t('settings.remote.save_failed');
+        return;
+      }
       if (kind === 'probe') {
         caps = await upkeep.remoteProbe();
         probe = caps.error || !caps.reachable ? 'fail' : 'ok';
@@ -181,6 +189,7 @@
 </script>
 
 <Switch id="remote_enabled" checked={r.enabled} onchange={(v) => save(patch({ enabled: v }))} />
+<p class="mode-hint">{t('settings.remote.overview')}</p>
 <TextRow
   id="remote_url"
   value={r.url}
@@ -192,21 +201,22 @@
       errors: { invalid_input: t('settings.remote.url_bad') },
     })}
 />
+<Row id="remote_mode">
+  <Segmented
+    label={label('remote_mode')}
+    value={r.mode}
+    options={(['http', 'webdav'] as RemoteStorageMode[]).map((v) => ({
+      value: v,
+      label: t(`settings.remote.mode_${v}` as Key),
+    }))}
+    onchange={(v) => chooseMode(v)}
+  />
+</Row>
 {#if r.url.trim()}
-  <Row id="remote_mode">
-    <Segmented
-      label={label('remote_mode')}
-      value={r.mode}
-      options={(['http', 'webdav'] as RemoteStorageMode[]).map((v) => ({
-        value: v,
-        label: t(`settings.remote.mode_${v}` as Key),
-      }))}
-      onchange={(v) => chooseMode(v)}
-    />
-  </Row>
   {#if showAuth}
     {#if r.mode === 'webdav'}
       <div class="auth-method">
+        <p class="field-label">{t('settings.remote.auth_method')}</p>
         <Segmented
           label={t('settings.remote.auth_method')}
           value={authMethod}
@@ -216,6 +226,9 @@
           ]}
           onchange={(v) => chooseWebdavAuth(v)}
         />
+        {#if pendingAuth}
+          <p class="pending">{t('settings.remote.auth_not_saved')}</p>
+        {/if}
       </div>
       {#if authMethod === 'basic'}
         <TextRow
@@ -288,16 +301,10 @@
             })
           : t('settings.remote.not_configured')}
       </p>
-      {#if caps?.error}
-        <div class="badges"><span class="badge bad">{caps.error}</span></div>
-      {/if}
       {#if job?.running}
         <p class="job" role="status">
           {t('settings.remote.running', { done: job.songs_done, total: job.songs_total })}
         </p>
-      {/if}
-      {#if failure}
-        <p class="failure" role="alert">{failure}</p>
       {/if}
       {#if report}
         <div class="report">
@@ -390,14 +397,14 @@
     <div class="actions">
       <Button
         busy={busy === 'probe'}
-        disabled={!!busy || !!job?.running}
+        disabled={!configured || !!busy || !!job?.running}
         onclick={() => run('probe')}
       >
         {t('settings.remote.probe')}
       </Button>
       <Button
         busy={busy === 'prefetch'}
-        disabled={!!busy || !!job?.running}
+        disabled={!configured || !!busy || !!job?.running}
         onclick={() => run('prefetch')}
       >
         {t('settings.remote.prefetch')}
@@ -406,14 +413,14 @@
         <Button
           variant="primary"
           busy={busy === 'sync'}
-          disabled={!!busy || !!job?.running || !write}
+          disabled={!configured || !!busy || !!job?.running || !write}
           onclick={() => run('sync')}
         >
           {t('settings.remote.sync')}
         </Button>
         <Button
           busy={busy === 'upload'}
-          disabled={!!busy || !!job?.running || !write}
+          disabled={!configured || !!busy || !!job?.running || !write}
           onclick={() => run('upload')}
         >
           {t('settings.remote.upload')}
@@ -425,10 +432,21 @@
         </Button>
       {/if}
     </div>
+    {#if failure}
+      <p class="failure" role="alert">{failure}</p>
+    {/if}
     {#if probe === 'ok'}
       <p class="probe ok" role="status">{t('settings.remote.probe_ok')}</p>
     {:else if probe === 'fail'}
-      <p class="probe bad" role="alert">{t('settings.remote.probe_fail')}</p>
+      <p class="probe bad" role="alert">
+        {t('settings.remote.probe_fail')}{#if caps?.error}<span>：{caps.error}</span>{/if}
+      </p>
+    {/if}
+    {#if shownMode === 'webdav' && caps && caps.reachable && !caps.error && !caps.writable}
+      <p class="failure" role="alert">{t('settings.remote.not_writable_hint')}</p>
+    {/if}
+    {#if !r.enabled && !configured}
+      <p class="failure">{t('settings.remote.turn_on_hint')}</p>
     {/if}
   </Row>
 {/if}
@@ -443,30 +461,27 @@
   p {
     margin: 0;
   }
-  .summary {
+  .summary,
+  .field-label {
     font-weight: 700;
+  }
+  .mode-hint {
+    color: var(--ink-2);
+    font-size: var(--t-xs);
+    margin: 4px 0 8px;
+  }
+  .field-label {
+    margin: 0 0 4px;
+  }
+  .pending {
+    color: var(--ink-2);
+    font-size: var(--t-xs);
+    margin-top: 4px;
   }
   .counts,
   .issues li,
   .songs li {
     color: var(--ink-2);
-  }
-  .badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 10px;
-    border-radius: 999px;
-    background: var(--fill-2);
-    font-weight: 700;
-    font-size: var(--t-xs);
-  }
-  .badge.bad {
-    background: color-mix(in srgb, var(--bad) 22%, transparent);
   }
   .failure,
   .probe.bad {

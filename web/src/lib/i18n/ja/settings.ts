@@ -496,23 +496,23 @@ export default {
     },
     remote_mode: {
       l: '接続の種類',
-      h: 'HTTP は必要なファイルを読み取るだけです。WebDAV は書き込み、メタデータの先読み、双方向の同期もできます。',
+      h: 'HTTP か WebDAV を選びます。',
     },
     remote_username: {
       l: 'WebDAV ユーザー名',
-      h: '基本認証のユーザー名です。空欄の場合は Bearer トークンを使います。',
+      h: 'Basic 認証のユーザー名です。Bearer を使うサーバーではアクセストークンを使ってください。',
     },
     remote_password: {
-      l: 'WebDAV のpassword',
-      h: 'サーバーにのみ保存され、二度と表示されません。空欄なら保存済みのpasswordを維持します。',
+      l: 'WebDAV パスワード',
+      h: 'サーバーにのみ保存され、二度と表示されません。空欄なら保存済みのパスワードを維持します。',
     },
     remote_status: {
       l: 'ストレージの状態',
-      h: '設定されているストレージと利用できる機能、最後の先読みまたは同期の結果、競合、エラーです。',
+      h: '設定されているストレージ、前回の先読みまたは同期の結果、競合、エラーです。',
     },
     remote_actions: {
       l: 'テスト・先読み・同期',
-      h: '接続を確認し、メタデータをライブラリフォルダーへダウンロードし、双方向の同期や足りないファイルのアップロードを行います。',
+      h: '接続確認、メタデータの先読み、同期、不足ファイルのアップロードを行います。',
     },
     docs: { l: 'APIドキュメント', h: '使用できる操作の一覧です。ページ上でテストできます。' },
     tokens: {
@@ -1341,6 +1341,7 @@ export default {
   },
   remote: {
     url_placeholder: 'https://storage.example.com',
+    overview: 'HTTP は読み取り専用、WebDAV は書き込みと同期に対応します。',
     token_placeholder: '空欄で保存済みのトークンを維持',
     token_new_placeholder: 'ベアラートークン',
     remove: 'トークンを削除',
@@ -1369,6 +1370,9 @@ export default {
     probe: '接続をテスト',
     probe_ok: '接続に成功しました',
     probe_fail: '接続に失敗しました',
+    auth_not_saved: 'まだ保存されていません。新しい認証情報を入力して保存すると切り替わります。',
+    save_failed: '設定を保存できませんでした',
+    turn_on_hint: 'テストするにはリモートストレージを有効にしてください。',
     sign_in: 'サインインを追加',
     remove_sign_in: 'サインインを削除',
     auth_method: '認証方法',

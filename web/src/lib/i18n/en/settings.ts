@@ -526,11 +526,11 @@ export default {
     },
     remote_mode: {
       l: 'Connection type',
-      h: 'HTTP only reads files on demand. WebDAV can also write, prefetch metadata and sync both ways.',
+      h: 'Choose HTTP or WebDAV.',
     },
     remote_username: {
       l: 'WebDAV user name',
-      h: 'User name for Basic authentication. Leave empty to use the bearer token instead.',
+      h: 'User name for Basic authentication. Use an access token instead if the server uses Bearer.',
     },
     remote_password: {
       l: 'WebDAV password',
@@ -538,11 +538,11 @@ export default {
     },
     remote_status: {
       l: 'Storage status',
-      h: 'Which storage is configured, its capabilities and the last prefetch or sync result, conflicts and errors.',
+      h: 'Which storage is configured, the last prefetch or sync result, conflicts and errors.',
     },
     remote_actions: {
       l: 'Test, prefetch and sync',
-      h: 'Check the connection, download metadata into the library folder, sync both ways or upload missing files over WebDAV.',
+      h: 'Check the connection, prefetch metadata, sync or upload missing files.',
     },
     docs: { l: 'API docs', h: 'Lists everything the API can do and lets you try it on the page.' },
     tokens: {
@@ -1372,6 +1372,7 @@ export default {
   },
   remote: {
     url_placeholder: 'https://storage.example.com',
+    overview: 'HTTP only reads files; WebDAV can also write and sync.',
     token_placeholder: 'Leave blank to keep the stored token',
     token_new_placeholder: 'Bearer token',
     remove: 'Remove token',
@@ -1399,6 +1400,9 @@ export default {
     probe: 'Test connection',
     probe_ok: 'Connection works',
     probe_fail: 'Connection failed',
+    auth_not_saved: 'Not saved yet — enter the new credential and save to switch sign-in.',
+    save_failed: 'Could not save the settings',
+    turn_on_hint: 'Turn on remote storage to test.',
     sign_in: 'Add sign-in',
     remove_sign_in: 'Remove sign-in',
     auth_method: 'Sign-in method',
